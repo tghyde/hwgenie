@@ -226,6 +226,11 @@ def test_api_remote_hidden_in_grader_mode(grading_folder, cfg,
         client.post("/api/remote/scan", {}, expect=404)
         client.post("/api/remote/push",
                     {"path": str(grading_folder)}, expect=404)
+        client.get("/api/remote/conflicts?path=" + str(grading_folder),
+                   expect=404)
+        client.post("/api/remote/resolve",
+                    {"path": str(grading_folder), "keep": "server"},
+                    expect=404)
     finally:
         server.shutdown()
 
@@ -321,20 +326,20 @@ def _gf(parts: dict, updated: str) -> dict:
 T1, T2 = "2026-09-26T10:00:00+00:00", "2026-09-27T19:00:00+00:00"
 
 
-def test_merge_without_base_flags_differences_instead_of_overwriting():
-    """First pull (no base yet): a non-empty local grade that differs from
-    the server's is kept and flagged — whatever the time stamps say (an
-    old local correction with no per-part stamp used to lose to any later
-    grader save on the same file)."""
-    server = _gf({"1": (5, "Taj", {}), "2": (4, "Taj", {})}, T2)
-    local = _gf({"1": (5, "Taj", {}), "2": (5, "Taj", {})}, T1)
+def test_merge_flags_differences_instead_of_overwriting():
+    """A non-empty local grade that differs from the server's is kept and
+    flagged, whatever the time stamps say — even a much newer server
+    edit doesn't override it."""
+    server = _gf({"1": (5, "Taj", {"updated": T2}),
+                  "2": (4, "Taj", {"updated": T2})}, T2)
+    local = _gf({"1": (5, "Taj", {"updated": T1}),
+                 "2": (5, "Taj", {"updated": T1})}, T1)
     merged, rep = rg.merge_grade_file(local, server)
-    assert merged["parts"]["2"]["score"] == 5
-    assert rep["conflicts"] == ["2"] and rep["taken"] == rep["kept"] == []
-    assert set(rep["base"]) == {"1"}             # only reconciled parts
+    assert merged == local
+    assert rep == {"taken": [], "decided": [], "conflicts": ["2"]}
 
 
-def test_merge_takes_server_for_empty_local_and_new_parts():
+def test_merge_takes_server_only_where_local_is_empty():
     server = _gf({"1": (4, "Taj", {}), "2": (3, "Taj", {})}, T2)
     local = _gf({"1": (None, None, {})}, T1)
     merged, rep = rg.merge_grade_file(local, server)
@@ -347,8 +352,8 @@ def test_merge_server_empty_keeps_local_silently():
     server = _gf({"1": (None, None, {})}, T2)
     local = _gf({"1": (5, "Trevor", {})}, T1)
     merged, rep = rg.merge_grade_file(local, server)
-    assert merged["parts"]["1"]["score"] == 5
-    assert rep["kept"] == ["1"] and rep["conflicts"] == []
+    assert merged == local
+    assert rep == {"taken": [], "decided": [], "conflicts": []}
 
 
 def test_merge_ignores_stamps_drafts_and_grader_names():
@@ -358,28 +363,29 @@ def test_merge_ignores_stamps_drafts_and_grader_names():
     assert merged == local and rep["conflicts"] == rep["taken"] == []
 
 
-def test_merge_three_way_with_base():
-    base = {"parts": {"1": {"score": 4, "comments": []},
-                      "2": {"score": 4, "comments": []},
-                      "3": {"score": 4, "comments": []}}}
-    # part 1: grader regraded, local untouched -> take server
-    # part 2: corrected locally, server untouched -> keep local
-    # part 3: both changed -> conflict
-    server = _gf({"1": (2, "Taj", {}), "2": (4, "Taj", {}),
-                  "3": (3, "Taj", {})}, T2)
-    local = _gf({"1": (4, "Taj", {}), "2": (5, "Trevor", {}),
-                 "3": (5, "Trevor", {})}, T1)
-    merged, rep = rg.merge_grade_file(local, server, base)
-    assert [merged["parts"][k]["score"] for k in "123"] == [2, 5, 5]
-    assert rep["taken"] == ["1"] and rep["kept"] == ["2"]
-    assert rep["conflicts"] == ["3"]
-
-
 def test_merge_comment_change_is_a_difference():
     server = _gf({"1": (5, "Taj", {"comments": [{"anchor": None,
                                                  "text": "nice"}]})}, T2)
     local = _gf({"1": (5, "Taj", {})}, T1)
     assert rg.merge_grade_file(local, server)[1]["conflicts"] == ["1"]
+
+
+def test_merge_decision_only_covers_the_exact_pair():
+    decisions = {"1": {"local": {"score": 5, "comments": []},
+                       "server": {"score": 4, "comments": []},
+                       "keep": "local"}}
+    local = _gf({"1": (5, "Trevor", {})}, T1)
+    server = _gf({"1": (4, "Taj", {})}, T2)
+    assert rg.merge_grade_file(local, server, decisions)[1]["decided"] == ["1"]
+    # the grader changes it again -> back to review
+    server = _gf({"1": (3, "Taj", {})}, T2)
+    assert rg.merge_grade_file(local, server, decisions)[1][
+        "conflicts"] == ["1"]
+    # or the local grade changes -> back to review too
+    local = _gf({"1": (2, "Trevor", {})}, T1)
+    server = _gf({"1": (4, "Taj", {})}, T2)
+    assert rg.merge_grade_file(local, server, decisions)[1][
+        "conflicts"] == ["1"]
 
 
 def _write(d, slug, data):
@@ -403,7 +409,7 @@ def test_merge_grades_flags_then_remembers_decisions(tmp_path):
     summary = rg.merge_grades(stage, grades, log.append)
     assert summary["new"] == ["C"] and summary["unchanged"] == 1
     assert summary["conflicts"] == {"A": ["1", "2"]}
-    assert summary["taken"] == {} and summary["kept"] == {}
+    assert summary["taken"] == {} and summary["decided"] == {}
     assert _score(grades, "A") == 5                      # local kept
     assert any("flagged for review" in l for l in log)
     conf = json.loads((grades / ".pull" / "conflicts.json").read_text())
@@ -418,29 +424,32 @@ def test_merge_grades_flags_then_remembers_decisions(tmp_path):
     assert _score(grades, "A", "1") == 5 and _score(grades, "A", "2") == 3
     assert not (grades / ".pull" / "conflicts.json").exists()
     assert (grades / rg.PRE_PULL_DIR / "A.json").is_file()   # backup
+    dec = json.loads((grades / ".pull" / "decisions.json").read_text())
+    assert dec["A"]["1"]["local"]["score"] == 5
+    assert dec["A"]["1"]["server"]["score"] == 4
+    assert dec["A"]["1"]["keep"] == "local"
 
     # pulling again asks nothing ...
     s2 = rg.merge_grades(stage, grades)
-    assert s2["conflicts"] == {} and _score(grades, "A", "1") == 5
-    assert s2["kept"] == {"A": ["1"]}
-    # ... until a grader changes the part on the server: the kept local
-    # grade differs from what the server now says -> ask again
+    assert s2["conflicts"] == {} and s2["decided"] == {"A": ["1"]}
+    assert _score(grades, "A", "1") == 5
+    # ... until a grader changes the part on the server: still not
+    # overridden, but back up for review
     _write(stage, "A", _gf({"1": (3, "Taj", {}), "2": (3, "Taj", {})}, T2))
     assert rg.merge_grades(stage, grades)["conflicts"] == {"A": ["1"]}
+    assert _score(grades, "A", "1") == 5
 
 
-def test_merge_grades_takes_grader_regrade_after_a_pull(tmp_path):
+def test_merge_grades_never_takes_a_newer_server_regrade(tmp_path):
+    """Pulled once, untouched locally, then the grader regrades: the old
+    local grade stays and the change goes to review."""
     stage, grades = tmp_path / "stage", tmp_path / "grades"
-    _write(stage, "B", _gf({"1": (3, "Taj", {})}, T1))
+    _write(stage, "B", _gf({"1": (3, "Taj", {"updated": T1})}, T1))
     rg.merge_grades(stage, grades)                       # first pull: new
-    _write(stage, "B", _gf({"1": (4, "Taj", {})}, T2))   # grader regrades
-    log = []
-    s = rg.merge_grades(stage, grades, log.append)
-    assert s["taken"] == {"B": ["1"]} and s["conflicts"] == {}
-    assert _score(grades, "B") == 4
-    assert json.loads((grades / rg.PRE_PULL_DIR / "B.json").read_text()
-                      )["parts"]["1"]["score"] == 3
-    assert any(l.startswith("B: took server part(s) 1") for l in log)
+    _write(stage, "B", _gf({"1": (4, "Taj", {"updated": T2})}, T2))
+    s = rg.merge_grades(stage, grades)
+    assert s["taken"] == {} and s["conflicts"] == {"B": ["1"]}
+    assert _score(grades, "B") == 3
 
 
 def test_list_conflicts_labels_and_self_clears(grading_folder):
@@ -512,3 +521,28 @@ def test_pull_merges_from_a_staging_copy(grading_folder, cfg, monkeypatch):
     assert json.loads(store.path("Bob-B").read_text())["parts"]["1"]["score"] == 2
     assert any("1 new," in l and "1 part(s) where local and server grades "
                "differ need review" in l for l in log)
+
+
+def test_grader_page_has_no_server_tools():
+    from hwgenie.grade_gui import render_picker
+    local, grader = render_picker(False), render_picker(True)
+    assert 'id="remreview"' in local and 'id="sec-remote"' in local
+    for marker in ('id="remreview"', 'id="sec-remote"', "Keep local",
+                   "Use server", "Push to server"):
+        assert marker not in grader
+
+
+def test_push_never_sends_review_bookkeeping(grading_folder, cfg,
+                                             monkeypatch):
+    calls = []
+
+    def fake_run(cmd, log, input_text=None, timeout=600):
+        calls.append(cmd)
+        if cmd[0] == "ssh" and "test -d" in cmd[-1]:
+            raise GradeError("no grades/ on the server yet")
+        return ""
+
+    monkeypatch.setattr(rg, "_run", fake_run)
+    rg.push(grading_folder, cfg)
+    rs = next(c for c in calls if c[0] == "rsync")
+    assert "/grades/.pull/" in rs and "/grades/.pre-pull/" in rs

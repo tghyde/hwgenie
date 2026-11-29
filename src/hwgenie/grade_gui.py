@@ -1602,7 +1602,14 @@ def render_picker(grader_only: bool = False) -> str:
     nav = ('<div class="appnav">'
            '<a class="brand" href="/grading">hwGenie __LAMP__</a></div>'
            if grader_only else nav_header("grading"))
-    return (PICKER_PAGE.replace("__NAV__", nav)
+    page = PICKER_PAGE
+    if grader_only:
+        # graders never see the instructor's server tools (push, pull,
+        # local-vs-server review); the endpoints 404 for them as well
+        page = re.sub(r"(<!--|/\*)LOCAL-ONLY(-->|\*/).*?"
+                      r"(<!--|/\*)/LOCAL-ONLY(-->|\*/)", "", page,
+                      flags=re.S)
+    return (page.replace("__NAV__", nav)
                        .replace("__LAMP__", LAMP_SVG)
                        .replace("__CFG__",
                                 json.dumps({"grader": grader_only})))
@@ -3907,6 +3914,7 @@ __NAV__
     has it.</p>
   </div>
   <div id="err"></div>
+  <!--LOCAL-ONLY-->
   <div id="sec-remote" data-view="remote" style="display:none">
     <h2 class="sechead">External Grading</h2>
     <div class="remhead">
@@ -3922,10 +3930,11 @@ __NAV__
         <button class="ghost" id="revlocal">Keep all local</button>
         <button class="ghost" id="revclose">Close</button></div>
       <p class="hint">These parts hold <em>different</em> grades here and
-      on the grading server, and nothing says which is right &mdash;
-      often a correction you made locally. Your local grade stays until
-      you choose. The choice is remembered: the next pull won&rsquo;t ask
-      about that part again unless a grader changes it on the server.</p>
+      on the grading server &mdash; often a correction you made locally.
+      A pull never overrides a local grade by itself: yours stays until
+      you choose. The choice is saved with both grades, so later pulls
+      won&rsquo;t ask again unless one of them changes. Only you see
+      this; graders can&rsquo;t.</p>
       <table class="rev"><thead><tr><th>Student</th><th>Part</th>
         <th>Local (this Mac)</th><th>Server (graders)</th><th></th></tr>
       </thead><tbody id="revrows"></tbody></table>
@@ -3942,6 +3951,7 @@ __NAV__
     the server&rsquo;s differ it keeps yours and asks you to review.</p>
     <div id="remlog" class="hint" style="display:none"></div>
   </div>
+  <!--/LOCAL-ONLY-->
 </main>
 <script>
 "use strict";
@@ -4366,6 +4376,7 @@ function showView(view) {
   }
 })();
 
+/*LOCAL-ONLY*/
 // ------------------------------------------------------ external grading --
 
 let SCAN = null, remTimer = null;
@@ -4554,10 +4565,10 @@ async function resolveConf(body) {
   refreshConflicts();
 }
 
-$("#revclose").addEventListener("click", () => {
+$("#revclose")?.addEventListener("click", () => {
   REVIEW = null; renderReview();
 });
-$("#revlocal").addEventListener("click", () => {
+$("#revlocal")?.addEventListener("click", () => {
   const c = REVIEW && CONF[REVIEW];
   if (!c) return;
   if (!confirm(`Keep your local grade for all ${c.list.length} part(s) ` +
@@ -4612,9 +4623,9 @@ function pullRemote(name) {
   remotePost("/api/remote/pull", {path: match.path});
 }
 
-$("#remrefresh").addEventListener("click",
+$("#remrefresh")?.addEventListener("click",
   () => remotePost("/api/remote/scan", {}));
-$("#pushbtn").addEventListener("click", () => {
+$("#pushbtn")?.addEventListener("click", () => {
   const p = $("#pushsel").value;
   if (!p) return;
   if (!confirm(`Push "${srvName(p)}" to the grading server?\n\nThis ` +
@@ -4625,6 +4636,7 @@ $("#pushbtn").addEventListener("click", () => {
   remotePost("/api/remote/push", {path: p});
 });
 
+/*/LOCAL-ONLY*/
 $("#open").addEventListener("click", () => {
   const p = $("#path").value.trim();
   if (p) openPath(p);

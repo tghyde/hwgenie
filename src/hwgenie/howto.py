@@ -187,17 +187,18 @@ __NAV__
       live in the assignment&rsquo;s row here; everything anyone enters
       is labeled with their name.</li>
     <li>When grading is done, click <b class="ui">Pull grades</b> to
-      merge their work into your local folder, part by part. A part
-      only the grader changed since the last pull is taken (your
-      previous file is saved to <code>grades/.pre-pull/</code> first); a
-      part only you changed is kept. Where your grade and the
-      server&rsquo;s differ and nothing says which is newer &mdash; e.g.
-      corrections made before this check existed &mdash; your grade is
-      kept and a red <b class="ui">Review N</b> button appears in the
-      row: it lists both versions side by side, with
+      merge their work into your local folder, part by part. The server
+      only fills in parts that are empty locally &mdash; it never
+      overrides a grade you have, however recently a grader edited it.
+      Where your grade and the server&rsquo;s differ, yours is kept and
+      a red <b class="ui">Review N</b> button appears in the row: it
+      lists both versions side by side, with
       <b class="ui">Keep local</b> / <b class="ui">Use server</b> per
-      part. The choice is remembered, so the next pull won&rsquo;t ask
-      about that part again unless a grader changes it.</li>
+      part (<b class="ui">Use server</b> saves your old file to
+      <code>grades/.pre-pull/</code> first). Each choice is saved with
+      both grades, so later pulls don&rsquo;t ask again unless one of
+      them changes. The review lives only in your local app &mdash;
+      graders never see it.</li>
     <li><b class="ui">Overview</b> (next to Pull, and in the
       grader&rsquo;s header) shows how the assignment went: average per
       part with the feedback pages&rsquo; score pies, the distribution of
@@ -206,8 +207,8 @@ __NAV__
   </ol>
   <div class="note warn">While an assignment is on the server, grade it
   there rather than locally where you can; local fixes survive a pull,
-  and a part edited on both sides is flagged for review rather than
-  overwritten. <b>Pull before you re-push</b> (a push mirrors your local
+  and any part whose grades differ is flagged for your review rather
+  than overwritten. <b>Pull before you re-push</b> (a push mirrors your local
   copy over the server&rsquo;s &mdash; late submissions are fine to add
   this way, just pull first).</div>
   <p>Grading entirely on your own Mac works too, of course &mdash; skip
