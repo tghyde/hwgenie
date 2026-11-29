@@ -23,10 +23,13 @@ bundle the assignment's template.tex into the folder and relativize the
 manifest's template path (an absolute local path means nothing on the
 server), then ``rsync --delete`` — so the server copy is an exact
 mirror.  Pull fetches grades/*.json and MERGES them into the local
-files part by part, newest edit wins (a local correction made after the
-grader's last save survives; a part the server changed later replaces
-the local one, whose file is first saved to grades/.pre-pull/).  Nothing
-local is deleted.  Server-side assignment names: a folder literally named
+files part by part, three-way: grades/.pull/base/ remembers the server's
+version of each part as last reconciled, so a part only the grader
+changed is taken (the local file first saved to grades/.pre-pull/), a
+part only changed here is kept, and a part where both hold different
+non-empty grades is kept local and listed in grades/.pull/conflicts.json
+for the instructor to settle in the app (the decision is remembered, so
+the next pull doesn't ask again).  Nothing local is deleted.  Server-side assignment names: a folder literally named
 ``grading`` is listed under its parent's name (ps01/grading -> ps01).
 """
 
@@ -252,9 +255,10 @@ def _remote_has_grades(cfg: dict, name: str, log) -> bool:
 
 def pull(folder: Path, cfg: dict, log=lambda s: None) -> str:
     """Fetch the server's grades/*.json for this assignment and merge them
-    into the local grading folder, part by part, newest edit wins — so a
-    correction the instructor made locally after the grader's last save
-    survives the pull (see merge_grades).  Deletes nothing."""
+    into the local grading folder, part by part (see merge_grade_file): a
+    non-empty local grade is never silently replaced — differences that
+    can't be explained are kept local and flagged for review.  Deletes
+    nothing."""
     folder = Path(folder).resolve()
     if not (folder / MANIFEST_NAME).is_file():
         raise GradeError(f"{folder} is not a grading folder")
@@ -266,71 +270,158 @@ def pull(folder: Path, cfg: dict, log=lambda s: None) -> str:
         _run(["rsync", "-rlt", f"{cfg['host']}:{cfg['root']}/{name}/grades/",
               f"{stage}/"], log)
         summary = merge_grades(stage, folder / "grades", log)
-    log(f"pulled grades for '{name}': {len(summary['new'])} new, "
-        f"{len(summary['kept'])} with newer local edits kept, "
-        f"{len(summary['taken'])} updated from the server, "
-        f"{summary['unchanged']} unchanged")
+    log(pull_summary_line(name, summary))
     return name
 
 
+def pull_summary_line(name: str, summary: dict) -> str:
+    n_conf = sum(len(v) for v in summary["conflicts"].values())
+    line = (f"pulled grades for '{name}': {len(summary['new'])} new, "
+            f"{len(summary['kept'])} with local corrections kept, "
+            f"{len(summary['taken'])} updated from the server, "
+            f"{summary['unchanged']} unchanged")
+    if n_conf:
+        line += (f" — {n_conf} part(s) where local and server grades "
+                 "differ need review (local grades kept until you decide)")
+    return line
+
+
 PRE_PULL_DIR = ".pre-pull"     # inside grades/: local files a pull replaced
+PULL_DIR = ".pull"             # inside grades/: merge bookkeeping
+BASE_DIR = "base"              # .pull/base/<slug>.json: server parts last seen
+CONFLICTS_NAME = "conflicts.json"  # .pull/conflicts.json: parts to review
 
 
 def _part_key(k: str):
     return (0, int(k)) if k.isdigit() else (1, k)
 
 
-def _stamp(part: dict, data: dict) -> str:
-    """When a part was last edited: its own stamp (v0.59+), else the
-    file's.  ISO-8601 UTC strings compare correctly as text."""
-    return str(part.get("updated") or data.get("updated") or "")
+def _grade(part: dict | None) -> tuple:
+    """What a part's grade IS for merging: the score and the comments.
+    Stamps, the grader's name, AI drafts and derived fields don't count."""
+    if not part:
+        return (None, ())
+    comments = tuple((c.get("anchor") or None, str(c.get("text", "")))
+                     for c in (part.get("comments") or [])
+                     if isinstance(c, dict))
+    return (part.get("score"), comments)
 
 
-def merge_grade_file(local: dict | None, server: dict) -> tuple[dict, dict]:
+def _empty(part: dict | None) -> bool:
+    return _grade(part) == (None, ())
+
+
+def _now() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def merge_grade_file(local: dict | None, server: dict,
+                     base: dict | None = None) -> tuple[dict, dict]:
     """Merge one student's server grade file into the local one.
 
-    Part by part: a part only one side has is taken from that side; a
-    part that differs goes to whichever side edited it more recently, the
-    local copy winning ties (and the whole comparison when neither side
-    is stamped).  Returns ``(merged, report)`` with ``report`` =
-    ``{"kept": [parts local won], "taken": [parts server won]}``.
+    ``base`` holds, per part, the server's version the last time the two
+    sides were reconciled (by a pull or a review decision).  Part by part:
+
+    * same grade on both sides, or the server has nothing -> keep local;
+    * local empty -> take the server's;
+    * local still equals the base (untouched here since) -> take the
+      server's: a grader changed it;
+    * server still equals the base -> keep local: a correction made here
+      (or a review decision to keep it);
+    * otherwise both sides hold different grades and nothing says which
+      is right -> keep local AND flag it for review (``conflicts``).
+
+    A local grade is never replaced without a reason, so corrections made
+    locally before this bookkeeping existed get flagged, not lost.
+    Returns ``(merged, report)``, report = ``{"kept", "taken",
+    "conflicts": [part keys], "base": {part: server part to remember}}``.
     """
+    report: dict = {"kept": [], "taken": [], "conflicts": [], "base": {}}
     if local is None:
-        return json.loads(json.dumps(server)), {"kept": [], "taken": []}
+        merged = json.loads(json.dumps(server))
+        report["base"] = dict(server.get("parts") or {})
+        return merged, report
     lparts = local.get("parts") or {}
     sparts = server.get("parts") or {}
+    bparts = (base or {}).get("parts") or {}
     merged_parts: dict = {}
-    kept: list[str] = []
-    taken: list[str] = []
     for k in sorted(set(lparts) | set(sparts), key=_part_key):
-        lp, sp = lparts.get(k), sparts.get(k)
-        if lp is None:
-            merged_parts[k] = sp
-            taken.append(k)
-        elif sp is None or lp == sp:
+        lp, sp, bp = lparts.get(k), sparts.get(k), bparts.get(k)
+        if sp is None:
             merged_parts[k] = lp
-        elif _stamp(sp, server) > _stamp(lp, local):
+            continue
+        if lp is not None and _grade(lp) == _grade(sp):
+            merged_parts[k] = lp
+            report["base"][k] = sp
+        elif _empty(lp):
             merged_parts[k] = sp
-            taken.append(k)
+            report["base"][k] = sp
+            if not _empty(sp):
+                report["taken"].append(k)
+        elif bp is not None and _grade(lp) == _grade(bp):
+            merged_parts[k] = sp                # grader changed it since
+            report["base"][k] = sp
+            report["taken"].append(k)
+        elif (bp is not None and _grade(sp) == _grade(bp)) or _empty(sp):
+            merged_parts[k] = lp                # corrected here; keep
+            report["kept"].append(k)
         else:
-            merged_parts[k] = lp
-            kept.append(k)
+            merged_parts[k] = lp                # can't tell: ask
+            report["conflicts"].append(k)
     merged = dict(local)
     merged["parts"] = merged_parts
-    stamps = [x for x in (local.get("updated"), server.get("updated")) if x]
-    if stamps:
-        merged["updated"] = max(str(x) for x in stamps)
-    return json.loads(json.dumps(merged)), {"kept": kept, "taken": taken}
+    if report["taken"]:
+        stamps = [x for x in (local.get("updated"), server.get("updated"))
+                  if x]
+        if stamps:
+            merged["updated"] = max(str(x) for x in stamps)
+    return json.loads(json.dumps(merged)), report
+
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def _base_path(grades_dir: Path, slug: str) -> Path:
+    return Path(grades_dir) / PULL_DIR / BASE_DIR / f"{slug}.json"
+
+
+def _conflicts_path(grades_dir: Path) -> Path:
+    return Path(grades_dir) / PULL_DIR / CONFLICTS_NAME
+
+
+def _remember_base(grades_dir: Path, slug: str, parts: dict) -> None:
+    if not parts:
+        return
+    bf = _base_path(grades_dir, slug)
+    base = _read_json(bf, {})
+    base.setdefault("parts", {}).update(json.loads(json.dumps(parts)))
+    _write_json(bf, base)
 
 
 def merge_grades(stage: Path, grades_dir: Path, log=lambda s: None) -> dict:
     """Merge every ``<slug>.json`` in ``stage`` (a fresh copy of the
     server's grades/) into ``grades_dir`` with merge_grade_file.  A local
     file that loses a part to the server is first copied to
-    ``grades/.pre-pull/<slug>.json`` so nothing is lost silently."""
+    ``grades/.pre-pull/<slug>.json``; parts that need a decision are
+    listed in ``grades/.pull/conflicts.json`` (see list_conflicts)."""
     stage, grades_dir = Path(stage), Path(grades_dir)
     grades_dir.mkdir(parents=True, exist_ok=True)
-    summary: dict = {"new": [], "kept": {}, "taken": {}, "unchanged": 0}
+    summary: dict = {"new": [], "kept": {}, "taken": {}, "conflicts": {},
+                     "unchanged": 0}
+    cpath = _conflicts_path(grades_dir)
+    conflicts = _read_json(cpath, {})
     for sf in sorted(stage.glob("*.json")):
         slug = sf.stem
         try:
@@ -347,32 +438,46 @@ def merge_grades(stage: Path, grades_dir: Path, log=lambda s: None) -> dict:
                 log(f"{slug}: local file is not valid JSON — replaced by "
                     f"the server's (old copy in grades/{PRE_PULL_DIR}/)")
                 _backup(lf, grades_dir)
-        merged, rep = merge_grade_file(local, server)
+        base = _read_json(_base_path(grades_dir, slug), None)
+        merged, rep = merge_grade_file(local, server, base)
+        _remember_base(grades_dir, slug, rep["base"])
+        conflicts.pop(slug, None)
+        if rep["conflicts"]:
+            sparts = server.get("parts") or {}
+            lparts = (local or {}).get("parts") or {}
+            conflicts[slug] = {k: {"server": sparts[k], "local": lparts[k],
+                                   "pulled": _now()}
+                               for k in rep["conflicts"]}
+            summary["conflicts"][slug] = rep["conflicts"]
+            log(f"{slug}: part(s) {', '.join(rep['conflicts'])} differ "
+                "from the server — local grade kept, flagged for review")
         if local is None:
             summary["new"].append(slug)
             log(f"{slug}: new")
         if rep["kept"]:
             summary["kept"][slug] = rep["kept"]
             log(f"{slug}: kept local part(s) {', '.join(rep['kept'])} "
-                "(edited here after the server's copy)")
+                "(changed here, not on the server)")
         if local is not None and merged == local:
-            if not rep["kept"]:
+            if not rep["kept"] and not rep["conflicts"]:
                 summary["unchanged"] += 1
             continue                      # nothing to write
         if rep["taken"] and local is not None:
             summary["taken"][slug] = rep["taken"]
-            replaced = [k for k in rep["taken"]
-                        if (local.get("parts") or {}).get(k) is not None]
-            if replaced:
+            lparts = local.get("parts") or {}
+            if any(not _empty(lparts.get(k)) for k in rep["taken"]):
                 _backup(lf, grades_dir)
-                log(f"{slug}: took server part(s) {', '.join(rep['taken'])} "
-                    "(newer than local; the local file was saved to "
-                    f"grades/{PRE_PULL_DIR}/ first)")
+                log(f"{slug}: took server part(s) "
+                    f"{', '.join(rep['taken'])} (changed by the grader; "
+                    f"the local file was saved to grades/{PRE_PULL_DIR}/ "
+                    "first)")
             else:
                 log(f"{slug}: took server part(s) {', '.join(rep['taken'])}")
-        tmp = lf.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(merged, indent=2) + "\n")
-        tmp.replace(lf)
+        _write_json(lf, merged)
+    if conflicts:
+        _write_json(cpath, conflicts)
+    elif cpath.is_file():
+        cpath.unlink()
     return summary
 
 
@@ -380,6 +485,107 @@ def _backup(lf: Path, grades_dir: Path) -> None:
     bdir = grades_dir / PRE_PULL_DIR
     bdir.mkdir(exist_ok=True)
     shutil.copy2(lf, bdir / lf.name)
+
+
+# ------------------------------------------------------- pull conflicts --
+
+def _side(part: dict | None) -> dict:
+    part = part or {}
+    return {"score": part.get("score"),
+            "comments": [str(c.get("text", ""))
+                         for c in (part.get("comments") or [])
+                         if isinstance(c, dict)],
+            "by": part.get("by"), "updated": part.get("updated")}
+
+
+def list_conflicts(folder: Path) -> list[dict]:
+    """The parts a pull flagged, for review: what the local file holds
+    now beside the server's version.  A flag whose local grade has since
+    been made equal to the server's (edited in hwGrader) clears itself."""
+    from .grade import infer_n_parts, load_manifest, load_rubric
+    folder = Path(folder).resolve()
+    gdir = folder / "grades"
+    cpath = _conflicts_path(gdir)
+    conflicts = _read_json(cpath, {})
+    if not conflicts:
+        return []
+    try:
+        manifest = load_manifest(folder)
+        rubric = load_rubric(folder, infer_n_parts(manifest))
+        names = {u["slug"]: u.get("name") or u["slug"]
+                 for u in manifest.get("units", [])}
+    except (GradeError, OSError, KeyError, ValueError):
+        rubric, names = [], {}
+    out: list[dict] = []
+    changed = False
+    for slug in sorted(conflicts):
+        local = _read_json(gdir / f"{slug}.json", {})
+        lparts = local.get("parts") or {}
+        for k in sorted(conflicts[slug], key=_part_key):
+            sp = conflicts[slug][k]["server"]
+            lp = lparts.get(k)
+            if _grade(lp) == _grade(sp):          # settled in the grader
+                _remember_base(gdir, slug, {k: sp})
+                del conflicts[slug][k]
+                changed = True
+                continue
+            i = int(k) - 1 if k.isdigit() else -1
+            rp = rubric[i] if 0 <= i < len(rubric) else None
+            out.append({"slug": slug, "name": names.get(slug, slug),
+                        "part": k,
+                        "label": rp.label if rp else f"Part {k}",
+                        "max": rp.max if rp else None,
+                        "local": _side(lp), "server": _side(sp)})
+        if not conflicts[slug]:
+            del conflicts[slug]
+            changed = True
+    if changed:
+        if conflicts:
+            _write_json(cpath, conflicts)
+        else:
+            cpath.unlink()
+    return out
+
+
+def resolve_conflicts(folder: Path, keep: str, slug: str | None = None,
+                      part: str | None = None) -> int:
+    """Settle flagged parts (all of them, one student's, or one part):
+    ``keep="server"`` copies the server's grade into the local file
+    (backing it up to grades/.pre-pull/ first), ``keep="local"`` leaves it.
+    Either way the server's version is remembered as seen, so the next
+    pull doesn't flag that part again unless the server changes it.
+    Returns how many flagged parts remain."""
+    if keep not in ("local", "server"):
+        raise GradeError(f"keep must be 'local' or 'server', not {keep!r}")
+    folder = Path(folder).resolve()
+    gdir = folder / "grades"
+    cpath = _conflicts_path(gdir)
+    conflicts = _read_json(cpath, {})
+    for s in [s for s in sorted(conflicts) if slug in (None, s)]:
+        ks = [k for k in conflicts[s] if part in (None, str(k))]
+        if not ks:
+            continue
+        if keep == "server":
+            lf = gdir / f"{s}.json"
+            local = _read_json(lf, {})
+            if lf.is_file():
+                _backup(lf, gdir)
+            local.setdefault("parts", {})
+            for k in ks:
+                local["parts"][k] = json.loads(
+                    json.dumps(conflicts[s][k]["server"]))
+            local["updated"] = _now()
+            _write_json(lf, local)
+        _remember_base(gdir, s, {k: conflicts[s][k]["server"] for k in ks})
+        for k in ks:
+            del conflicts[s][k]
+        if not conflicts[s]:
+            del conflicts[s]
+    if conflicts:
+        _write_json(cpath, conflicts)
+    elif cpath.is_file():
+        cpath.unlink()
+    return sum(len(v) for v in conflicts.values())
 
 
 # ------------------------------------------------------------- app state --
@@ -463,9 +669,15 @@ def _do_scan(cfg: dict, log) -> None:
     log(f"found {len(assignments)} assignment(s) on {cfg['host']}")
 
 
-def api_get(path: str):
+def api_get(path: str, q: dict | None = None):
     if path == "/api/remote":
         return REMOTE.snapshot(), 200
+    if path == "/api/remote/conflicts":
+        folder = Path(str(((q or {}).get("path") or [""])[0]))
+        if not (folder / MANIFEST_NAME).is_file():
+            return {"ok": False,
+                    "error": f"{folder} is not a grading folder"}, 400
+        return {"ok": True, "conflicts": list_conflicts(folder)}, 200
     return None
 
 
@@ -476,6 +688,23 @@ def api_post(path: str, data: dict):
         folder = Path(str(data.get("path", "")))
         return REMOTE.start(
             "push", lambda cfg, log: push(folder, cfg, log))
+    if path == "/api/remote/resolve":
+        folder = Path(str(data.get("path", "")))
+        if not (folder / MANIFEST_NAME).is_file():
+            return {"ok": False,
+                    "error": f"{folder} is not a grading folder"}, 400
+        with REMOTE.lock:
+            if REMOTE.running == "pull":
+                return {"ok": False, "error": "a pull is running — "
+                        "try again when it finishes"}, 409
+        try:
+            left = resolve_conflicts(
+                folder, str(data.get("keep", "")),
+                data.get("slug") or None,
+                None if data.get("part") in (None, "") else str(data["part"]))
+        except GradeError as e:
+            return {"ok": False, "error": str(e)}, 400
+        return {"ok": True, "remaining": left}, 200
     if path == "/api/remote/pull":
         folder = Path(str(data.get("path", "")))
         return REMOTE.start(

@@ -318,75 +318,174 @@ def _gf(parts: dict, updated: str) -> dict:
             "updated": updated}
 
 
-def test_merge_keeps_newer_local_part():
-    """The instructor corrects part 2 locally after the grader's last
-    save: the pull must keep it (this used to be overwritten)."""
-    server = _gf({"1": (5, "Taj", {"updated": "2026-09-26T10:00:00+00:00"}),
-                  "2": (3, "Taj", {"updated": "2026-09-26T10:00:00+00:00"})},
-                 "2026-09-26T10:00:00+00:00")
-    local = _gf({"1": (5, "Taj", {"updated": "2026-09-26T10:00:00+00:00"}),
-                 "2": (5, "Trevor", {"updated": "2026-09-27T19:00:00+00:00"})},
-                "2026-09-27T19:00:00+00:00")
+T1, T2 = "2026-09-26T10:00:00+00:00", "2026-09-27T19:00:00+00:00"
+
+
+def test_merge_without_base_flags_differences_instead_of_overwriting():
+    """First pull (no base yet): a non-empty local grade that differs from
+    the server's is kept and flagged — whatever the time stamps say (an
+    old local correction with no per-part stamp used to lose to any later
+    grader save on the same file)."""
+    server = _gf({"1": (5, "Taj", {}), "2": (4, "Taj", {})}, T2)
+    local = _gf({"1": (5, "Taj", {}), "2": (5, "Taj", {})}, T1)
     merged, rep = rg.merge_grade_file(local, server)
     assert merged["parts"]["2"]["score"] == 5
-    assert rep == {"kept": ["2"], "taken": []}
-    assert merged["updated"] == "2026-09-27T19:00:00+00:00"
+    assert rep["conflicts"] == ["2"] and rep["taken"] == rep["kept"] == []
+    assert set(rep["base"]) == {"1"}             # only reconciled parts
 
 
-def test_merge_takes_newer_server_part_and_new_parts():
-    server = _gf({"1": (4, "Taj", {"updated": "2026-09-27T20:00:00+00:00"}),
-                  "2": (5, "Taj", {"updated": "2026-09-26T10:00:00+00:00"}),
-                  "3": (2, "Taj", {"updated": "2026-09-27T20:00:00+00:00"})},
-                 "2026-09-27T20:00:00+00:00")
-    local = _gf({"1": (5, "Trevor", {"updated": "2026-09-27T19:00:00+00:00"}),
-                 "2": (5, "Taj", {"updated": "2026-09-26T10:00:00+00:00"})},
-                "2026-09-27T19:00:00+00:00")
+def test_merge_takes_server_for_empty_local_and_new_parts():
+    server = _gf({"1": (4, "Taj", {}), "2": (3, "Taj", {})}, T2)
+    local = _gf({"1": (None, None, {})}, T1)
     merged, rep = rg.merge_grade_file(local, server)
-    assert [merged["parts"][k]["score"] for k in ("1", "2", "3")] == [4, 5, 2]
-    assert rep == {"kept": [], "taken": ["1", "3"]}
+    assert [merged["parts"][k]["score"] for k in ("1", "2")] == [4, 3]
+    assert rep["taken"] == ["1", "2"] and rep["conflicts"] == []
+    assert rg.merge_grade_file(None, server)[0] == server
 
 
-def test_merge_legacy_files_use_file_stamp_local_wins_ties():
-    """Files from before v0.59 carry no per-part stamps: the file-level
-    'updated' decides, and with no stamps at all the local copy wins."""
-    server = _gf({"1": (3, "Taj", {})}, "2026-09-26T10:00:00+00:00")
-    local = _gf({"1": (5, "Trevor", {})}, "2026-09-27T19:00:00+00:00")
+def test_merge_server_empty_keeps_local_silently():
+    server = _gf({"1": (None, None, {})}, T2)
+    local = _gf({"1": (5, "Trevor", {})}, T1)
     merged, rep = rg.merge_grade_file(local, server)
-    assert merged["parts"]["1"]["score"] == 5 and rep["kept"] == ["1"]
-    server["updated"] = "2026-09-28T00:00:00+00:00"
+    assert merged["parts"]["1"]["score"] == 5
+    assert rep["kept"] == ["1"] and rep["conflicts"] == []
+
+
+def test_merge_ignores_stamps_drafts_and_grader_names():
+    server = _gf({"1": (5, "Taj", {"updated": T2, "ai_draft": {"s": 1}})}, T2)
+    local = _gf({"1": (5, "Trevor", {"updated": T1})}, T1)
     merged, rep = rg.merge_grade_file(local, server)
-    assert merged["parts"]["1"]["score"] == 3 and rep["taken"] == ["1"]
-    a = {"parts": {"1": {"score": 1}}}
-    b = {"parts": {"1": {"score": 2}}}
-    assert rg.merge_grade_file(a, b)[0]["parts"]["1"]["score"] == 1
-    assert rg.merge_grade_file(None, b)[0] == b
+    assert merged == local and rep["conflicts"] == rep["taken"] == []
 
 
-def test_merge_grades_dir_backs_up_and_logs(tmp_path):
+def test_merge_three_way_with_base():
+    base = {"parts": {"1": {"score": 4, "comments": []},
+                      "2": {"score": 4, "comments": []},
+                      "3": {"score": 4, "comments": []}}}
+    # part 1: grader regraded, local untouched -> take server
+    # part 2: corrected locally, server untouched -> keep local
+    # part 3: both changed -> conflict
+    server = _gf({"1": (2, "Taj", {}), "2": (4, "Taj", {}),
+                  "3": (3, "Taj", {})}, T2)
+    local = _gf({"1": (4, "Taj", {}), "2": (5, "Trevor", {}),
+                 "3": (5, "Trevor", {})}, T1)
+    merged, rep = rg.merge_grade_file(local, server, base)
+    assert [merged["parts"][k]["score"] for k in "123"] == [2, 5, 5]
+    assert rep["taken"] == ["1"] and rep["kept"] == ["2"]
+    assert rep["conflicts"] == ["3"]
+
+
+def test_merge_comment_change_is_a_difference():
+    server = _gf({"1": (5, "Taj", {"comments": [{"anchor": None,
+                                                 "text": "nice"}]})}, T2)
+    local = _gf({"1": (5, "Taj", {})}, T1)
+    assert rg.merge_grade_file(local, server)[1]["conflicts"] == ["1"]
+
+
+def _write(d, slug, data):
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{slug}.json").write_text(json.dumps(data))
+
+
+def _score(grades, slug, k="1"):
+    return json.loads((grades / f"{slug}.json").read_text())["parts"][k]["score"]
+
+
+def test_merge_grades_flags_then_remembers_decisions(tmp_path):
     stage, grades = tmp_path / "stage", tmp_path / "grades"
-    stage.mkdir(); grades.mkdir()
-    old = "2026-09-26T10:00:00+00:00"; new = "2026-09-27T19:00:00+00:00"
-    # A: local newer -> kept; B: server newer -> taken + backup;
-    # C: only on server -> new; D: identical -> unchanged
-    (stage / "A.json").write_text(json.dumps(_gf({"1": (3, "Taj", {"updated": old})}, old)))
-    (grades / "A.json").write_text(json.dumps(_gf({"1": (5, "T", {"updated": new})}, new)))
-    (stage / "B.json").write_text(json.dumps(_gf({"1": (3, "Taj", {"updated": new})}, new)))
-    (grades / "B.json").write_text(json.dumps(_gf({"1": (5, "T", {"updated": old})}, old)))
-    (stage / "C.json").write_text(json.dumps(_gf({"1": (4, "Taj", {})}, old)))
-    (stage / "D.json").write_text(json.dumps(_gf({"1": (4, "Taj", {})}, old)))
-    (grades / "D.json").write_text(json.dumps(_gf({"1": (4, "Taj", {})}, old)))
+    # A: differs -> flagged; C: only on server -> new; D: identical
+    _write(stage, "A", _gf({"1": (4, "Taj", {}), "2": (3, "Taj", {})}, T2))
+    _write(grades, "A", _gf({"1": (5, "T", {}), "2": (2, "T", {})}, T1))
+    _write(stage, "C", _gf({"1": (4, "Taj", {})}, T1))
+    _write(stage, "D", _gf({"1": (4, "Taj", {})}, T1))
+    _write(grades, "D", _gf({"1": (4, "Taj", {})}, T1))
     log = []
     summary = rg.merge_grades(stage, grades, log.append)
-    assert summary == {"new": ["C"], "kept": {"A": ["1"]},
-                       "taken": {"B": ["1"]}, "unchanged": 1}
-    assert json.loads((grades / "A.json").read_text())["parts"]["1"]["score"] == 5
-    assert json.loads((grades / "B.json").read_text())["parts"]["1"]["score"] == 3
-    backup = grades / rg.PRE_PULL_DIR / "B.json"
-    assert json.loads(backup.read_text())["parts"]["1"]["score"] == 5
-    assert not (grades / rg.PRE_PULL_DIR / "A.json").exists()
-    assert (grades / "C.json").is_file()
-    assert any(l.startswith("A: kept local part(s) 1") for l in log)
+    assert summary["new"] == ["C"] and summary["unchanged"] == 1
+    assert summary["conflicts"] == {"A": ["1", "2"]}
+    assert summary["taken"] == {} and summary["kept"] == {}
+    assert _score(grades, "A") == 5                      # local kept
+    assert any("flagged for review" in l for l in log)
+    conf = json.loads((grades / ".pull" / "conflicts.json").read_text())
+    assert conf["A"]["1"]["server"]["score"] == 4
+    # a re-pull before deciding still flags them
+    assert rg.merge_grades(stage, grades)["conflicts"] == {"A": ["1", "2"]}
+
+    # decide: keep local for part 1, take the server's for part 2
+    folder = tmp_path                       # grades/ lives right here
+    assert rg.resolve_conflicts(folder, "local", "A", "1") == 1
+    assert rg.resolve_conflicts(folder, "server", "A", "2") == 0
+    assert _score(grades, "A", "1") == 5 and _score(grades, "A", "2") == 3
+    assert not (grades / ".pull" / "conflicts.json").exists()
+    assert (grades / rg.PRE_PULL_DIR / "A.json").is_file()   # backup
+
+    # pulling again asks nothing ...
+    s2 = rg.merge_grades(stage, grades)
+    assert s2["conflicts"] == {} and _score(grades, "A", "1") == 5
+    assert s2["kept"] == {"A": ["1"]}
+    # ... until a grader changes the part on the server: the kept local
+    # grade differs from what the server now says -> ask again
+    _write(stage, "A", _gf({"1": (3, "Taj", {}), "2": (3, "Taj", {})}, T2))
+    assert rg.merge_grades(stage, grades)["conflicts"] == {"A": ["1"]}
+
+
+def test_merge_grades_takes_grader_regrade_after_a_pull(tmp_path):
+    stage, grades = tmp_path / "stage", tmp_path / "grades"
+    _write(stage, "B", _gf({"1": (3, "Taj", {})}, T1))
+    rg.merge_grades(stage, grades)                       # first pull: new
+    _write(stage, "B", _gf({"1": (4, "Taj", {})}, T2))   # grader regrades
+    log = []
+    s = rg.merge_grades(stage, grades, log.append)
+    assert s["taken"] == {"B": ["1"]} and s["conflicts"] == {}
+    assert _score(grades, "B") == 4
+    assert json.loads((grades / rg.PRE_PULL_DIR / "B.json").read_text()
+                      )["parts"]["1"]["score"] == 3
     assert any(l.startswith("B: took server part(s) 1") for l in log)
+
+
+def test_list_conflicts_labels_and_self_clears(grading_folder):
+    grades = grading_folder / "grades"
+    stage = grading_folder.parent / "stage"
+    _write(stage, "Doe-Jane", _gf({"1": (3, "Taj", {}), "2": (2, "Taj", {})},
+                                  T2))
+    _write(grades, "Doe-Jane", _gf({"1": (4, "Trevor", {}),
+                                    "2": (1, "Trevor", {})}, T1))
+    rg.merge_grades(stage, grades)
+    items = rg.list_conflicts(grading_folder)
+    assert [(x["slug"], x["part"], x["label"], x["max"]) for x in items] == [
+        ("Doe-Jane", "1", "1.1", 4.0), ("Doe-Jane", "2", "1.2", 2.5)]
+    assert items[0]["local"]["score"] == 4 and items[0]["server"]["score"] == 3
+    # fixed in hwGrader to match the server: the flag clears itself
+    store = GradeStore(grading_folder, load_rubric(grading_folder, 3))
+    store.update("Doe-Jane", 1, {"score": 3})
+    assert [x["part"] for x in rg.list_conflicts(grading_folder)] == ["2"]
+    assert rg.resolve_conflicts(grading_folder, "local") == 0
+    assert rg.list_conflicts(grading_folder) == []
+    with pytest.raises(GradeError):
+        rg.resolve_conflicts(grading_folder, "both")
+
+
+def test_api_conflicts_and_resolve(grading_folder, cfg, fresh_state):
+    from hwgenie.grade_gui import AppHolder
+    grades = grading_folder / "grades"
+    stage = grading_folder.parent / "stage"
+    _write(stage, "Roe-Rick", _gf({"1": (3, "Taj", {})}, T2))
+    _write(grades, "Roe-Rick", _gf({"1": (4, "Trevor", {})}, T1))
+    rg.merge_grades(stage, grades)
+    holder = AppHolder(root=grading_folder)
+    server, client = _start_server(holder)
+    try:
+        import urllib.parse
+        r = client.get("/api/remote/conflicts?path=" +
+                       urllib.parse.quote(str(grading_folder)))
+        assert r["ok"] and r["conflicts"][0]["slug"] == "Roe-Rick"
+        r = client.post("/api/remote/resolve",
+                        {"path": str(grading_folder), "keep": "server",
+                         "slug": "Roe-Rick", "part": "1"})
+        assert r == {"ok": True, "remaining": 0}
+        assert _score(grades, "Roe-Rick") == 3
+    finally:
+        server.shutdown()
 
 
 def test_pull_merges_from_a_staging_copy(grading_folder, cfg, monkeypatch):
@@ -411,4 +510,5 @@ def test_pull_merges_from_a_staging_copy(grading_folder, cfg, monkeypatch):
     after = json.loads(store.path("Alice-A").read_text())
     assert after["parts"]["1"]["score"] == 5                  # kept
     assert json.loads(store.path("Bob-B").read_text())["parts"]["1"]["score"] == 2
-    assert any("1 new, 1 with newer local edits kept" in l for l in log)
+    assert any("1 new," in l and "1 part(s) where local and server grades "
+               "differ need review" in l for l in log)

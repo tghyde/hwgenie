@@ -947,9 +947,9 @@ def make_handler(holder: AppHolder):
                 from .howto import render_howto
                 holder.alive()
                 self._send(render_howto().encode("utf-8"))
-            elif url.path == "/api/remote" and not grader_only:
+            elif url.path.startswith("/api/remote") and not grader_only:
                 from .remote_grading import api_get as remote_get
-                res = remote_get(url.path)
+                res = remote_get(url.path, q)
                 if res is None:
                     self._send(b"not found", code=404)
                 else:
@@ -3680,6 +3680,31 @@ __BASE__
     flex: 1; font: inherit; padding: .45rem .6rem; color: var(--fg);
     background: var(--card-bg); border: 1px solid var(--border);
   }
+  .remrow button { white-space: nowrap; flex-shrink: 0; }
+  .remrow .path { min-width: 3rem; }
+  .remrow .meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .remrow button.rreview { color: var(--alert); border-color: var(--alert);
+                           font-weight: 600; }
+  #remreview { margin: .9rem 0 1rem; padding: .7rem .8rem;
+               background: var(--card-bg);
+               border-left: 3px solid var(--alert); }
+  #remreview .revhead { display: flex; align-items: baseline; gap: .6rem; }
+  #remreview .revhead .grow { flex: 1; }
+  #remreview p.hint { margin: .4rem 0 .6rem; }
+  table.rev { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  table.rev th { text-align: left; font-weight: 600; color: var(--muted);
+                 font-size: .75rem; padding: .25rem .45rem;
+                 border-bottom: 1px solid var(--border); }
+  table.rev td { vertical-align: top; padding: .45rem .45rem;
+                 border-bottom: 1px solid var(--border); }
+  table.rev td a { color: var(--accent); text-decoration: none; }
+  table.rev .sc { font-weight: 700; font-size: 1rem; }
+  table.rev .sc.diff { color: var(--alert); }
+  table.rev .cm { margin: .2rem 0 0; padding-left: 1.1rem; }
+  table.rev .cm.diff { color: var(--alert); }
+  table.rev .who { color: var(--muted); font-size: .72rem; }
+  table.rev td.act { white-space: nowrap; text-align: right; }
+  table.rev td.act button { margin-left: .3rem; }
   #remlog { white-space: pre-wrap; font-family: ui-monospace, monospace;
             font-size: .72rem; margin-top: .6rem; }
   #clog { white-space: pre-wrap; font-family: ui-monospace, monospace;
@@ -3892,15 +3917,29 @@ __NAV__
       <button class="ghost" id="remrefresh">Refresh</button>
     </div>
     <div id="remrows"></div>
+    <div id="remreview" style="display:none">
+      <div class="revhead"><b id="revtitle"></b><span class="grow"></span>
+        <button class="ghost" id="revlocal">Keep all local</button>
+        <button class="ghost" id="revclose">Close</button></div>
+      <p class="hint">These parts hold <em>different</em> grades here and
+      on the grading server, and nothing says which is right &mdash;
+      often a correction you made locally. Your local grade stays until
+      you choose. The choice is remembered: the next pull won&rsquo;t ask
+      about that part again unless a grader changes it on the server.</p>
+      <table class="rev"><thead><tr><th>Student</th><th>Part</th>
+        <th>Local (this Mac)</th><th>Server (graders)</th><th></th></tr>
+      </thead><tbody id="revrows"></tbody></table>
+    </div>
     <div class="manual" id="rempush" style="display:none">
       <select id="pushsel"></select>
       <button id="pushbtn">Push to server</button>
     </div>
     <p class="hint" id="remhint" style="display:none">Push mirrors a local
     grading folder to the server, grades included &mdash; pull first if
-    the graders have work there you haven&rsquo;t fetched. Pull copies
-    the graders&rsquo; grades into the matching local folder (it never
-    deletes anything local).</p>
+    the graders have work there you haven&rsquo;t fetched. Pull merges
+    the graders&rsquo; grades into the matching local folder part by
+    part: it never deletes anything local, and where a local grade and
+    the server&rsquo;s differ it keeps yours and asks you to review.</p>
     <div id="remlog" class="hint" style="display:none"></div>
   </div>
 </main>
@@ -4398,6 +4437,9 @@ function renderRemote(st) {
       <span class="meta">${a.units} submissions · <span class="${
         done ? "done" : ""}">${a.graded}/${a.total} graded</span>${
         a.created ? " · " + esc(a.created) : ""}</span>
+      <button class="ghost rreview" data-name="${esc(a.name)}"
+        style="display:none" title="Local and server grades differ — choose
+        which to keep"></button>
       <button class="ghost rpull" data-name="${esc(a.name)}">Pull
         grades</button>
       <button class="ghost rview" data-name="${esc(a.name)}"
@@ -4406,6 +4448,9 @@ function renderRemote(st) {
   }).join("");
   rows.querySelectorAll(".rpull").forEach(b =>
     b.addEventListener("click", () => pullRemote(b.dataset.name)));
+  rows.querySelectorAll(".rreview").forEach(b =>
+    b.addEventListener("click", () => openReview(b.dataset.name)));
+  if (!busy) refreshConflicts();
   rows.querySelectorAll(".rview").forEach(b =>
     b.addEventListener("click", () => {
       const match = localMatch(b.dataset.name);
@@ -4425,6 +4470,101 @@ function localMatch(name) {
   }
   return match || null;
 }
+
+// ------------------------------------------ pull review (local vs server) --
+let CONF = {}, REVIEW = null, PULLED = null;
+
+async function refreshConflicts() {
+  const folders = (SCAN && SCAN.folders) || [];
+  for (const b of document.querySelectorAll("#remrows .rreview")) {
+    const name = b.dataset.name;
+    const m = folders.find(f => srvName(f.path) === name);
+    if (!m) continue;
+    let d;
+    try {
+      d = await (await fetch("/api/remote/conflicts?path=" +
+                             encodeURIComponent(m.path))).json();
+    } catch (e) { continue; }
+    const list = (d && d.ok && d.conflicts) || [];
+    CONF[name] = {path: m.path, list};
+    b.style.display = list.length ? "" : "none";
+    b.textContent = `Review ${list.length}`;
+  }
+  // a pull just finished with differences: show them straight away
+  if (PULLED && CONF[PULLED] && CONF[PULLED].list.length) REVIEW = PULLED;
+  PULLED = null;
+  renderReview();
+}
+
+function openReview(name) { REVIEW = name; renderReview(); }
+
+function sideCell(side, other, max) {
+  const fmt = v => v == null ? "—" : String(v);
+  const cmDiff = JSON.stringify(side.comments) !==
+                 JSON.stringify(other.comments);
+  const who = [side.by ? "by " + side.by : "",
+               side.updated ? side.updated.slice(0, 16).replace("T", " ")
+                 + " UTC" : ""].filter(Boolean).join(" · ");
+  return `<span class="sc${side.score !== other.score ? " diff" : ""}">${
+      esc(fmt(side.score))}</span>${max != null ? " / " + esc(String(max)) : ""}
+    ${side.comments.length ? `<ul class="cm${cmDiff ? " diff" : ""}">${
+      side.comments.map(c => `<li>${esc(c)}</li>`).join("")}</ul>`
+      : (cmDiff ? '<div class="who">no comments</div>' : "")}
+    ${who ? `<div class="who">${esc(who)}</div>` : ""}`;
+}
+
+function renderReview() {
+  const box = $("#remreview");
+  const c = REVIEW && CONF[REVIEW];
+  if (!c || !c.list.length) { box.style.display = "none"; REVIEW = null;
+                              return; }
+  box.style.display = "";
+  $("#revtitle").textContent = `${REVIEW}: ${c.list.length} part${
+    c.list.length === 1 ? "" : "s"} to review`;
+  $("#revrows").innerHTML = c.list.map((x, i) => `<tr>
+    <td><a target="_blank" href="/grading?folder=${encodeURIComponent(
+      c.path)}&student=${encodeURIComponent(x.slug)}"
+      title="Open this submission in hwGrader">${esc(x.name)}</a></td>
+    <td>${esc(x.label)}</td>
+    <td>${sideCell(x.local, x.server, x.max)}</td>
+    <td>${sideCell(x.server, x.local, x.max)}</td>
+    <td class="act">
+      <button class="ghost" data-i="${i}" data-keep="local">Keep local</button>
+      <button class="ghost" data-i="${i}" data-keep="server">Use server</button>
+    </td></tr>`).join("");
+  $("#revrows").querySelectorAll("button").forEach(b =>
+    b.addEventListener("click", () => {
+      const x = c.list[+b.dataset.i];
+      resolveConf({path: c.path, keep: b.dataset.keep,
+                   slug: x.slug, part: x.part});
+    }));
+}
+
+async function resolveConf(body) {
+  $("#err").style.display = "none";
+  try {
+    const r = await fetch("/api/remote/resolve",
+      {method: "POST", body: JSON.stringify(body)});
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "request failed");
+  } catch (e) {
+    $("#err").textContent = e.message;
+    $("#err").style.display = "block";
+  }
+  refreshConflicts();
+}
+
+$("#revclose").addEventListener("click", () => {
+  REVIEW = null; renderReview();
+});
+$("#revlocal").addEventListener("click", () => {
+  const c = REVIEW && CONF[REVIEW];
+  if (!c) return;
+  if (!confirm(`Keep your local grade for all ${c.list.length} part(s) ` +
+      `of "${REVIEW}" listed here?`))
+    return;
+  resolveConf({path: c.path, keep: "local"});
+});
 
 async function loadRemote(kick) {
   let st;
@@ -4464,9 +4604,11 @@ function pullRemote(name) {
   const match = localMatch(name);
   if (!match) return;
   if (!confirm(`Pull the graders' grades for "${name}" into\n` +
-      `${match.path}?\n\nServer grade files overwrite local ones with ` +
-      "the same name (nothing local is deleted)."))
+      `${match.path}?\n\nServer grades are merged part by part. ` +
+      "Nothing local is deleted, and where a local grade differs from " +
+      "the server's yours is kept and listed for you to review."))
     return;
+  PULLED = name;
   remotePost("/api/remote/pull", {path: match.path});
 }
 

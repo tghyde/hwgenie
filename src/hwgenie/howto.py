@@ -187,12 +187,17 @@ __NAV__
       live in the assignment&rsquo;s row here; everything anyone enters
       is labeled with their name.</li>
     <li>When grading is done, click <b class="ui">Pull grades</b> to
-      merge their work into your local folder. The merge is part by
-      part and the newest edit wins, so a correction you made locally
-      after the grader&rsquo;s last save is kept; a part the grader
-      changed later replaces yours, and your previous file is saved to
-      <code>grades/.pre-pull/</code> first. The log under the button
-      lists every part kept or taken.</li>
+      merge their work into your local folder, part by part. A part
+      only the grader changed since the last pull is taken (your
+      previous file is saved to <code>grades/.pre-pull/</code> first); a
+      part only you changed is kept. Where your grade and the
+      server&rsquo;s differ and nothing says which is newer &mdash; e.g.
+      corrections made before this check existed &mdash; your grade is
+      kept and a red <b class="ui">Review N</b> button appears in the
+      row: it lists both versions side by side, with
+      <b class="ui">Keep local</b> / <b class="ui">Use server</b> per
+      part. The choice is remembered, so the next pull won&rsquo;t ask
+      about that part again unless a grader changes it.</li>
     <li><b class="ui">Overview</b> (next to Pull, and in the
       grader&rsquo;s header) shows how the assignment went: average per
       part with the feedback pages&rsquo; score pies, the distribution of
@@ -201,8 +206,8 @@ __NAV__
   </ol>
   <div class="note warn">While an assignment is on the server, grade it
   there rather than locally where you can; local fixes survive a pull,
-  but two people editing the same part on both sides means the later
-  edit wins. <b>Pull before you re-push</b> (a push mirrors your local
+  and a part edited on both sides is flagged for review rather than
+  overwritten. <b>Pull before you re-push</b> (a push mirrors your local
   copy over the server&rsquo;s &mdash; late submissions are fine to add
   this way, just pull first).</div>
   <p>Grading entirely on your own Mac works too, of course &mdash; skip
