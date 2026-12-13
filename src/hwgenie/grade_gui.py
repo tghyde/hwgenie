@@ -193,6 +193,56 @@ def template_problem_blocks(text: str) -> list[dict]:
     return problems
 
 
+TIKZ_CACHE = "tikz-svgs.json"
+
+
+def load_or_render_tikz(folder: Path, template: Path) -> dict:
+    """{tikz source text -> svg} for a grading folder's template: from
+    ``<folder>/tikz-svgs.json`` when it was made from this exact template,
+    else rendered now (needs latex + dvisvgm) and saved there."""
+    import hashlib
+    from . import tikzsvg
+    from .collect import find_course_dir
+    folder, template = Path(folder), Path(template)
+    text = template.read_text(errors="replace")
+    spans = tikzsvg.tikz_spans(text)
+    if not spans:
+        return {}
+    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    cache = folder / TIKZ_CACHE
+    try:
+        data = json.loads(cache.read_text())
+        if data.get("template_sha256") == sha:
+            return {d["tex"]: d["svg"] for d in data.get("diagrams", [])}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    if not tikzsvg.available():
+        return {}
+    course = find_course_dir(template, folder)
+    # A grading copy of the source can predate a macro's move into
+    # coursedata.tex (math301 ps03's \mat): \providecommand keeps the
+    # course's definition instead of failing on "already defined".
+    bd = text.find("\\begin{document}")
+    rtext = (re.sub(r"\\newcommand\b", r"\\providecommand", text[:bd])
+             + text[bd:]) if bd != -1 else text
+    try:
+        svgs, warning = tikzsvg.render_document(
+            rtext, workdir=template.parent, extra_inputs=course)
+    except Exception:
+        return {}
+    if warning or not svgs:
+        return {}
+    out = {rtext[s:e]: svgs[s] for s, e in tikzsvg.tikz_spans(rtext)
+           if s in svgs}
+    try:
+        cache.write_text(json.dumps({
+            "template_sha256": sha,
+            "diagrams": [{"tex": k, "svg": v} for k, v in out.items()]}))
+    except OSError:
+        pass
+    return out
+
+
 class GradingApp:
     def __init__(self, folder: Path, grader_only: bool = False):
         self.folder = Path(folder)
@@ -210,6 +260,7 @@ class GradingApp:
         self._parts: dict[tuple[str, int], dict] = {}
         self._pdfmaps: dict[str, dict] = {}
         self._problems: dict | None = None
+        self._tikz: dict | None = None       # tikz source -> svg markup
         self._tmpl_labels: dict = {}   # \label targets from the template
         self._course_preamble: str | None = None
         self.export_state: dict = {"running": False, "error": None,
@@ -377,6 +428,40 @@ class GradingApp:
         p = self.folder / "submissions" / slug / "submission.pdf"
         return p if p.is_file() else None
 
+    def template_path(self) -> Path | None:
+        tmpl = (self.manifest.get("template") or {}).get("path")
+        path = Path(tmpl) if tmpl else None
+        if path is not None and not path.is_absolute():
+            path = self.folder / path
+        return path if path is not None and path.is_file() else None
+
+    def tikz_map(self) -> dict:
+        """The template's TikZ diagrams as SVG, keyed by each diagram's
+        source text (see tikz_svgs_for).  Rendered once on the instructor's
+        Mac — same latex→dvisvgm step as the course site — and kept in
+        ``tikz-svgs.json`` in the grading folder, which a push carries to
+        the grading server (it has no TeX).  {} when there are no diagrams
+        or they can't be rendered (the converter then shows its
+        see-the-PDF placeholder)."""
+        if self._tikz is not None:
+            return self._tikz
+        self._tikz = {}
+        path = self.template_path()
+        if path is None:
+            return self._tikz
+        self._tikz = load_or_render_tikz(self.folder, path)
+        return self._tikz
+
+    def tikz_svgs_for(self, tex: str) -> dict:
+        """{offset in ``tex`` -> svg} for the diagrams in a piece of the
+        template (a problem statement or a solution), for HtmlConverter."""
+        tm = self.tikz_map()
+        if not tm:
+            return {}
+        from .tikzsvg import tikz_spans
+        return {s: tm[tex[s:e]] for s, e in tikz_spans(tex)
+                if tex[s:e] in tm}
+
     def problems_payload(self) -> dict:
         """The assignment's problem statements, rendered from the template
         recorded in the manifest, with solution boxes tokenized so the app
@@ -403,7 +488,9 @@ class GradingApp:
                 try:
                     conv = HtmlConverter(blk["tex"], include_solutions=True,
                                          extra_preamble=preamble,
-                                         section=section)
+                                         section=section,
+                                         tikz_svgs=self.tikz_svgs_for(
+                                             blk["tex"]))
                     html = conv.convert()
                     result["warnings"].extend(conv.warnings)
                     self._tmpl_labels.update(conv.labels)
@@ -420,7 +507,9 @@ class GradingApp:
                     try:
                         sconv = HtmlConverter(stex, include_solutions=True,
                                               extra_preamble=preamble,
-                                              section=section)
+                                              section=section,
+                                              tikz_svgs=self.tikz_svgs_for(
+                                                  stex))
                         result["solutions"][str(n)] = sconv.convert()
                     except Exception as e:
                         result["warnings"].append(
@@ -1926,6 +2015,16 @@ __BASE__
   }
   input.score { -moz-appearance: textfield; appearance: textfield; }
   .pmax { color: var(--muted); font-size: .9rem; }
+  /* TikZ diagrams from the template (pre-rendered SVG, see
+     tikz-svgs.json): black was rewritten to currentColor so they follow
+     the theme; white fills are "paper" and take the background. */
+  .tikz-figure { text-align: center; margin: 1rem 0; color: var(--fg);
+                 --tikz-paper: var(--bg); }
+  .tikz-figure svg { max-width: 100%; height: auto; }
+  .tikz-figure [fill='#fff'], .tikz-figure [fill='#ffffff'] {
+    fill: var(--tikz-paper); }
+  .tikz-figure [stroke='#fff'], .tikz-figure [stroke='#ffffff'] {
+    stroke: var(--tikz-paper); }
   input.score.over { border-color: var(--alert);
                      outline: 2px solid var(--alert); }
   .overmax { margin: .45rem 0 .2rem; font-size: .82rem; }

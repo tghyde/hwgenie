@@ -263,9 +263,11 @@ def _statement_segments(app) -> tuple[dict, dict]:
             if not seg.strip():
                 continue
             try:
+                tikz = (app.tikz_svgs_for(seg)
+                        if hasattr(app, "tikz_svgs_for") else {})
                 conv = HtmlConverter(seg, include_solutions=True,
                                      extra_preamble=preamble,
-                                     section=section)
+                                     section=section, tikz_svgs=tikz)
                 segs[n] = conv.convert()
             except Exception:
                 pass
@@ -1223,6 +1225,16 @@ __KATEXHEAD__
     cursor: default; flex-shrink: 0; }
   footer { text-align: center; color: var(--muted); font-size: .8rem;
     font-family: system-ui, sans-serif; margin-top: 2.5rem; }
+  /* TikZ diagrams from the template (pre-rendered SVG, see
+     tikz-svgs.json): black was rewritten to currentColor so they follow
+     the theme; white fills are "paper" and take the background. */
+  .tikz-figure { text-align: center; margin: 1rem 0; color: var(--fg);
+                 --tikz-paper: var(--bg); }
+  .tikz-figure svg { max-width: 100%; height: auto; }
+  .tikz-figure [fill='#fff'], .tikz-figure [fill='#ffffff'] {
+    fill: var(--tikz-paper); }
+  .tikz-figure [stroke='#fff'], .tikz-figure [stroke='#ffffff'] {
+    stroke: var(--tikz-paper); }
 </style>
 </head>
 <body data-static="__STATIC__">

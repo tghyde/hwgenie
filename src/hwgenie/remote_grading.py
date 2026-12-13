@@ -247,6 +247,22 @@ def _bundle_template(stage: Path, log, folder: Path | None = None) -> None:
             "on the server")
 
 
+def _render_diagrams(folder: Path, log) -> None:
+    """Render the template's TikZ diagrams into tikz-svgs.json before a
+    push: the grading server has no TeX, so this file is how graders see
+    the diagrams in the problem and solution panes."""
+    from .grade_gui import TIKZ_CACHE, load_or_render_tikz
+    try:
+        m = json.loads((folder / MANIFEST_NAME).read_text())
+        tmpl = find_template(folder, (m.get("template") or {}).get("path"))
+        if tmpl is not None:
+            n = len(load_or_render_tikz(folder, tmpl))
+            if n:
+                log(f"{n} diagram(s) rendered into {TIKZ_CACHE}")
+    except Exception as e:           # never block a push over pictures
+        log(f"note: diagrams not rendered ({e})")
+
+
 def push(folder: Path, cfg: dict, log=lambda s: None) -> str:
     """Mirror a grading folder (minus return/) to the server; returns
     the server-side assignment name."""
@@ -254,6 +270,7 @@ def push(folder: Path, cfg: dict, log=lambda s: None) -> str:
     if not (folder / MANIFEST_NAME).is_file():
         raise GradeError(f"{folder} is not a grading folder")
     name = server_name(folder)
+    _render_diagrams(folder, log)
     with tempfile.TemporaryDirectory(prefix="hwgenie-push-") as tmp:
         stage = Path(tmp) / "stage"
         shutil.copytree(folder, stage,

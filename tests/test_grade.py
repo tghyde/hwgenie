@@ -704,3 +704,75 @@ def test_ping_reports_stale_and_restart_sets_events(tmp_path, monkeypatch):
     assert client.post("/api/restart", {})["ok"] is True
     assert holder.restart.wait(2)
     assert holder.shutdown.wait(2)
+
+
+# ------------------------------------------------ diagrams in the panes --
+
+TIKZ_STMT = r"\begin{tikzpicture}\draw (0,0) -- (1,1);\end{tikzpicture}"
+TIKZ_SOL = r"\begin{tikzpicture}\draw (0,0) circle (1);\end{tikzpicture}"
+
+
+def _tikz_template(grading_folder):
+    text = TEMPLATE_TEX.replace(
+        r"    Statement two.", "    Statement two.\n    " + TIKZ_STMT)
+    text = text.replace(
+        "        %Write your solution here\n    \\end{solution}\n"
+        "\\end{problem}\n\\end{document}",
+        "        Answer: " + TIKZ_SOL + "\n    \\end{solution}\n"
+        "\\end{problem}\n\\end{document}")
+    assert TIKZ_SOL in text
+    (grading_folder / "template.tex").write_text(text)
+    return text
+
+
+def test_template_diagrams_render_into_both_panes_and_cache(
+        grading_folder, monkeypatch):
+    """Statements and instructor solutions show the template's TikZ as
+    SVG; the render is saved in tikz-svgs.json, which a TeX-less grading
+    server reuses."""
+    import hwgenie.tikzsvg as tz
+    from hwgenie.grade_gui import TIKZ_CACHE, GradingApp
+    text = _tikz_template(grading_folder)
+    calls = []
+
+    def fake_render(t, workdir, extra_inputs=None):
+        calls.append(t)
+        return ({s: f"<svg>{t[s:e].count('circle')}</svg>"
+                 for s, e in tz.tikz_spans(t)}, None)
+
+    monkeypatch.setattr(tz, "available", lambda: True)
+    monkeypatch.setattr(tz, "render_document", fake_render)
+    pp = GradingApp(grading_folder).problems_payload()
+    assert '<div class="tikz-figure"><svg>0</svg></div>' in \
+        pp["problems"][1]["html"]
+    assert '<div class="tikz-figure"><svg>1</svg></div>' in \
+        pp["solutions"]["3"]
+    assert "see the PDF" not in pp["problems"][1]["html"]
+    assert (grading_folder / TIKZ_CACHE).is_file() and len(calls) == 1
+    # template \newcommands become \providecommand for the render only
+    assert r"\providecommand{\blue}" in calls[0]
+
+    # no TeX (the grading server): the cache still serves the diagrams
+    monkeypatch.setattr(tz, "available", lambda: False)
+    pp = GradingApp(grading_folder).problems_payload()
+    assert "<svg>1</svg>" in pp["solutions"]["3"] and len(calls) == 1
+
+    # a changed template invalidates the cache: placeholder, not a stale SVG
+    (grading_folder / "template.tex").write_text(text.replace("(1,1)", "(2,2)"))
+    pp = GradingApp(grading_folder).problems_payload()
+    assert "see the PDF" in pp["problems"][1]["html"]
+
+
+def test_push_renders_diagrams_first(grading_folder, monkeypatch):
+    import hwgenie.remote_grading as rg
+    import hwgenie.tikzsvg as tz
+    from hwgenie.grade_gui import TIKZ_CACHE, GradingApp
+    _tikz_template(grading_folder)
+    monkeypatch.setattr(tz, "available", lambda: True)
+    monkeypatch.setattr(tz, "render_document", lambda t, workdir,
+                        extra_inputs=None: ({s: "<svg/>" for s, _ in
+                                             tz.tikz_spans(t)}, None))
+    log = []
+    rg._render_diagrams(grading_folder, log.append)
+    assert (grading_folder / TIKZ_CACHE).is_file()
+    assert any("2 diagram(s)" in l for l in log)
