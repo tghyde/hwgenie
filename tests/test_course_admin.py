@@ -351,8 +351,8 @@ def test_do_upgrade_server(monkeypatch):
 
 def test_scan_reports_server_version(monkeypatch):
     import hwgenie.remote_grading as rg
-    monkeypatch.setattr(ca, "_gh_json", lambda args: [] if "list" in args
-                        else ["v0.44.0"])
+    monkeypatch.setattr(ca, "_gh_json", lambda args: [])
+    monkeypatch.setattr(ca, "_gh_tags", lambda: ["v0.44.0"])
     monkeypatch.setattr(ca, "_gh_raw", lambda repo, path: None)
     monkeypatch.setattr(rg, "load_config", lambda: {
         "host": "hwgrader", "url": "https://x", "python": "/opt/p",
@@ -365,3 +365,14 @@ def test_scan_reports_server_version(monkeypatch):
                               "error": None}
     monkeypatch.setattr(rg, "load_config", lambda: None)
     assert ca.scan([], lambda s: None)["server"] is None
+
+
+def test_gh_tags_survives_more_than_one_page(monkeypatch):
+    """Past 100 tags --paginate prints one result per page; one name per
+    line keeps every page readable (a per-page JSON array would not)."""
+    import subprocess
+    names = [f"v0.{i}.0" for i in range(101, 0, -1)]
+    monkeypatch.setattr(ca, "_run", lambda cmd, **k: subprocess.CompletedProcess(
+        cmd, 0, "\n".join(names[:100]) + "\n" + names[100] + "\n", ""))
+    tags = ca._gh_tags()
+    assert len(tags) == 101 and ca.latest_version(tags) == "0.101.0"

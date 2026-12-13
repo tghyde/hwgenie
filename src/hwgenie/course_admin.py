@@ -110,6 +110,20 @@ def _gh_json(args: list[str]):
         return None
 
 
+def _gh_tags() -> list[str]:
+    """Every hwgenie tag name.  One name per line: with --paginate a
+    per-page jq array would print one JSON array per page of 100, which
+    stops parsing as JSON once there are more than 100 tags."""
+    try:
+        p = _run(["gh", "api", f"repos/{HWGENIE_REPO}/tags?per_page=100",
+                  "--paginate", "--jq", ".[].name"])
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if p.returncode != 0:
+        return []
+    return [t.strip() for t in p.stdout.splitlines() if t.strip()]
+
+
 # ------------------------------------------------------- local clones --
 
 def find_local_clones(roots: list[Path]) -> dict[str, Path]:
@@ -179,8 +193,7 @@ def scan(roots: list[Path], log=lambda s: None) -> dict:
     names = [r["nameWithOwner"] for r in repos]
 
     log("Reading hwgenie tags and template pin…")
-    tags = _gh_json(["api", f"repos/{HWGENIE_REPO}/tags", "--paginate",
-                     "--jq", "[.[].name]"]) or []
+    tags = _gh_tags()
     latest = latest_version(tags)
     if latest is None:
         errors.append("could not read hwgenie release tags")
