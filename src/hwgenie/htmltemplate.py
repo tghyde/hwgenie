@@ -121,6 +121,11 @@ blockquote.epigraph footer {
   font-size: .9rem;
   color: var(--muted);
 }
+/* On narrow screens an author's forced line break lands mid-line once the
+   text has already wrapped, so let the epigraph reflow there instead. */
+@media (max-width: 640px) {
+  blockquote.epigraph br { display: none; }
+}
 .task { color: var(--accent); }
 .alert { color: var(--alert); }
 .fbox {
