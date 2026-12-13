@@ -410,3 +410,61 @@ def test_missing_worksheet_warns(grading_folder):
     assert result.worksheet is None
     assert any("grading-worksheet-upload.csv not written" in w
                for w in result.warnings)
+
+
+# ------------------------------------------- return files in the course clone --
+
+def test_return_files_land_in_the_course_clone_git_ignored(tmp_path):
+    """With a course clone next to the grading lab, Export writes to
+    <clone>/returns/<psNN>/, and git never sees any of it."""
+    import subprocess
+    from hwgenie.feedback import course_returns_dir, return_dir
+
+    clone = tmp_path / "math221-fall2026"
+    clone.mkdir()
+    (clone / "hwgenie.sty").write_text("% sty\n")
+    (clone / "README.md").write_text("course\n")
+    subprocess.run(["git", "init", "-q"], cwd=clone, check=True)
+    folder = make_grading_folder(tmp_path / "lab" / "math221" / "ps09")
+
+    assert return_dir(folder) == (clone / "returns" / "ps09").resolve()
+    assert course_returns_dir(tmp_path / "lab" / "math221") == \
+        (clone / "returns").resolve()
+
+    _seed_grades(folder)
+    result = build_feedback(folder, pdf=False)
+    out = clone / "returns" / "ps09"
+    assert result.out_dir.resolve() == out.resolve()
+    assert (out / "moodle-feedback.zip").is_file()
+    assert (out / "feedback" / "Doe-Jane" / "feedback.html").is_file()
+    assert not (folder / "return").exists()
+    st = subprocess.run(["git", "status", "--porcelain", "--ignored=no",
+                         "--untracked-files=all"], cwd=clone,
+                        capture_output=True, text=True, check=True).stdout
+    assert "returns" not in st and "README.md" in st
+
+
+def test_return_dir_falls_back_to_the_grading_folder(grading_folder):
+    from hwgenie.feedback import return_dir
+    assert return_dir(grading_folder) == grading_folder.resolve() / "return"
+
+
+def test_api_reveal_opens_the_return_folder(grading_folder, monkeypatch):
+    import hwgenie.grade_gui as gg
+    from hwgenie.grade_gui import AppHolder, GradingApp
+
+    opened = []
+    monkeypatch.setattr(gg.subprocess, "Popen",
+                        lambda cmd, *a, **k: opened.append(cmd))
+    holder = AppHolder(root=grading_folder)
+    holder.current = GradingApp(grading_folder)
+    server, client = _start_server(holder)
+    try:
+        res = client.post("/api/reveal", {}, expect=400)   # not exported
+        assert "nothing exported" in res["error"]
+        (grading_folder / "return").mkdir()
+        assert client.post("/api/reveal", {})["ok"] is True
+        assert opened and opened[-1][-1] == str(
+            grading_folder.resolve() / "return")
+    finally:
+        server.shutdown()

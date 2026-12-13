@@ -1204,6 +1204,39 @@ def make_handler(holder: AppHolder):
 
                 threading.Thread(target=job, daemon=True).start()
                 self._json({"ok": True})
+            elif self.path == "/api/reveal":
+                # open an assignment's (or a course's) return files in
+                # Finder — instructor-only; the path is worked out here,
+                # never taken from the request
+                if grader_only:
+                    self._json({"ok": False, "error": "not available on a "
+                                "grader-only server"}, 403)
+                    return
+                from .feedback import course_returns_dir, return_dir
+                if data.get("course"):
+                    target = course_returns_dir(Path(str(data["course"])))
+                    if target is None:
+                        self._json({"ok": False, "error": "no course clone "
+                                    "found next to the grading lab"}, 400)
+                        return
+                else:
+                    if not (app := self._app(folder)):
+                        return
+                    target = return_dir(app.folder)
+                    legacy = app.folder / "return"   # exports before 0.71
+                    if not target.is_dir() and legacy.is_dir():
+                        target = legacy
+                if not target.is_dir():
+                    self._json({"ok": False, "error": "nothing exported "
+                                f"yet — {target} doesn't exist"}, 400)
+                    return
+                opener = "open" if sys.platform == "darwin" else "xdg-open"
+                try:
+                    subprocess.Popen([opener, str(target)])
+                except OSError as e:
+                    self._json({"ok": False, "error": str(e)}, 500)
+                    return
+                self._json({"ok": True, "path": str(target)})
             elif self.path.startswith("/api/remote/") and not grader_only:
                 from .remote_grading import api_post as remote_post
                 res = remote_post(self.path, data)
@@ -1534,9 +1567,12 @@ def render_gradebook(course: Path) -> str:
                 f'<tr><td class="nm" title="{esc(st["email"])}">'
                 f'{esc(st["name"] or st["slug"])}</td>'
                 + "".join(cells) + f'<td class="free">{free}</td></tr>')
-        body += (f'<table class="gb"><thead><tr><th>Student</th>{head}'
+        # The wrapper is the scroll box, so the header row and the name
+        # column can stick to its edges while the grades slide under them.
+        body += (f'<div class="gb-wrap"><table class="gb"><thead><tr>'
+                 f'<th>Student</th>{head}'
                  '<th>Free late</th></tr></thead><tbody>'
-                 + "".join(trs) + "</tbody></table>")
+                 + "".join(trs) + "</tbody></table></div>")
         body += ('<p class="src">Bold totals are final (exported). Other '
                  'cells show grading progress with a provisional total '
                  'under the late policy; shaded cells were late — hover '
@@ -1548,6 +1584,8 @@ def render_gradebook(course: Path) -> str:
                           .replace("__KEEPALIVE__", KEEPALIVE_JS)
                           .replace("__LAMP__", LAMP_SVG)
                           .replace("__CSS__", BASE_CSS)
+                          .replace("__COURSE_PATH__",
+                                   json.dumps(str(course)).replace("<", "\\u003c"))
                           .replace("__COURSE__", esc(d["name"]))
                           .replace("__BODY__", body))
 
@@ -1561,7 +1599,19 @@ html, body { height: auto; min-height: 100%; }
 body { overflow: auto; display: block; }
 main { max-width: 74rem; margin: 1.5rem auto; padding: 0 1rem; }
 h1 { margin: 0 0 .2rem; }
-table.gb { border-collapse: collapse; font-size: .88rem; }
+/* Scroll box for the table: both scrollbars live here, so the header row
+   (top) and the student column (left) stay pinned as you slide around. */
+.gb-wrap { overflow: auto; max-height: calc(100vh - 10rem);
+  width: fit-content; max-width: 100%;
+  border: 1px solid var(--border, #ddd); border-radius: 6px; }
+table.gb { border-collapse: separate; border-spacing: 0; font-size: .88rem; }
+table.gb thead th { position: sticky; top: 0; z-index: 2;
+  background: var(--bg); box-shadow: inset 0 -2px 0 var(--border, #ddd); }
+table.gb td.nm, table.gb thead th:first-child { position: sticky; left: 0;
+  z-index: 1; background: var(--bg);
+  box-shadow: inset -2px 0 0 var(--border, #ddd); }
+table.gb thead th:first-child { z-index: 3;
+  box-shadow: inset -2px -2px 0 var(--border, #ddd); }
 table.gb th, table.gb td { padding: .4rem .6rem; text-align: right;
   border-bottom: 1px solid var(--border, #ddd); white-space: nowrap;
   vertical-align: baseline; }
@@ -1584,14 +1634,29 @@ table.gb td.free .used { color: var(--alert); }
 table.gb td.free .ok { color: var(--sol-accent, var(--accent)); }
 table.gb td.free .prov { color: var(--muted); }
 .none, p.src { color: var(--muted); font-size: .85rem; }
-p.err { color: var(--alert); }
+p.err, span.err { color: var(--alert); }
 </style></head><body>
 __NAV__
 <main>
 <h1>Gradebook — __COURSE__</h1>
-<p class="src"><a href="/grading?pick=1">← Grading</a></p>
+<p class="src"><a href="/grading?pick=1">← Grading</a> ·
+<a href="#" id="openret" title="Open this course's return files (one folder per assignment) in Finder">Return files folder</a>
+<span id="reterr" class="err"></span></p>
 __BODY__
 </main>
+<script>
+document.getElementById("openret").addEventListener("click", async ev => {
+  ev.preventDefault();
+  const err = document.getElementById("reterr");
+  err.textContent = "";
+  try {
+    const r = await fetch("/api/reveal", {method: "POST",
+      body: JSON.stringify({course: __COURSE_PATH__})});
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || "failed");
+  } catch (e) { err.textContent = " — " + e.message; }
+});
+</script>
 __KEEPALIVE__
 </body></html>"""
 
@@ -1861,6 +1926,16 @@ __BASE__
   }
   input.score { -moz-appearance: textfield; appearance: textfield; }
   .pmax { color: var(--muted); font-size: .9rem; }
+  input.score.over { border-color: var(--alert);
+                     outline: 2px solid var(--alert); }
+  .overmax { margin: .45rem 0 .2rem; font-size: .82rem; }
+  .overmax.held { display: flex; align-items: center; gap: .7rem;
+    flex-wrap: wrap; padding: .45rem .6rem; color: var(--alert);
+    background: color-mix(in srgb, var(--alert) 10%, transparent);
+    border-left: 3px solid var(--alert); }
+  .overmax.held button.ovr { color: var(--alert);
+    border-color: var(--alert); font-weight: 600; }
+  .overmax.kept { color: var(--muted); font-style: italic; }
   .flag-empty { font-size: .78rem; color: var(--alert); font-weight: 600; }
   button.flag-warn {
     border: none; background: none; cursor: pointer; padding: 0;
@@ -2053,6 +2128,9 @@ __BASE__
   <button class="ghost" id="export"
           title="Create the Moodle return files (feedback + zip + CSV)">
     Export</button>
+  <button class="ghost" id="returns"
+          title="Open this assignment's return files (the Moodle zip and worksheet) in Finder">
+    Return files</button>
   <span id="saveerr"></span>
   <span id="savestat" title="Save status"></span>
 </header>
@@ -2241,6 +2319,14 @@ function queueSave(slug, n, fields) {
   };
   pending[key] = {timer: setTimeout(run, 400), run};
   updateSaveStat();
+}
+
+// drop a queued (not yet sent) save, e.g. the "1" typed on the way to an
+// over-max "15" that is being held back
+function cancelSave(slug, n, field) {
+  const key = slug + "|" + n + "|" + field;
+  if (pending[key]) { clearTimeout(pending[key].timer); delete pending[key];
+                      updateSaveStat(); }
 }
 
 async function settleSaves() {
@@ -2606,6 +2692,7 @@ function partPanel(slug, n, opts) {
       ${u.pdf ? `<button class="ghost pdfbtn">PDF</button>` : ""}
       <button class="ghost toggle-tex" style="display:none">TeX</button>
     </div>
+    <div class="overmax" style="display:none"></div>
     <div class="pcontent"></div>
     <div class="pdraft" style="display:none"></div>
     <div class="pcomments"></div>`;
@@ -2616,18 +2703,61 @@ function partPanel(slug, n, opts) {
   const scoreEl = el.querySelector(".score");
   // scrolling past a focused number input must never change its value
   scoreEl.addEventListener("wheel", () => scoreEl.blur());
-  scoreEl.addEventListener("input", () => {
-    const v = scoreEl.value.trim();
-    const val = v === "" ? null : Number(v);
+  const commitScore = val => {
     const pd = pdata(slug, n);
     pd.score = val;
     pd.status = val === null ? "ungraded" : "graded";
     refreshSidebarCounts(slug, n);
     queueSave(slug, n, {score: val});
+  };
+  // A score above the part's max is held back (not saved) until the
+  // grader clicks Override — a typo guard, not a hard limit.
+  const overBox = el.querySelector(".overmax");
+  const showOver = (val, state) => {
+    scoreEl.classList.toggle("over", state === "held");
+    if (!state) { overBox.style.display = "none"; overBox.innerHTML = "";
+                  return; }
+    overBox.style.display = "";
+    overBox.className = "overmax " + state;
+    if (state === "kept") {
+      overBox.innerHTML = `Score is above this part&rsquo;s max ` +
+        `(${esc(String(val))} / ${esc(String(mx))}) &mdash; saved by ` +
+        `override.`;
+      return;
+    }
+    overBox.innerHTML = `<span><b>${esc(String(val))}</b> is more than ` +
+      `this part&rsquo;s max of <b>${esc(String(mx))}</b>, so it has ` +
+      `<b>not</b> been saved. Fix the score, or override if the extra ` +
+      `points are deliberate (e.g. bonus credit).</span>
+      <button class="ghost ovr">Override: save ${esc(String(val))} / ${
+        esc(String(mx))}</button>`;
+    overBox.querySelector(".ovr").addEventListener("click", () => {
+      commitScore(val);
+      showOver(val, "kept");
+      scoreEl.focus();
+    });
+  };
+  if (mx !== null && p.score !== null && p.score > mx)
+    showOver(p.score, "kept");
+  scoreEl.addEventListener("input", () => {
+    const v = scoreEl.value.trim();
+    const val = v === "" ? null : Number(v);
+    if (val !== null && mx !== null && val > mx) {
+      cancelSave(slug, n, "score");
+      showOver(val, "held");
+      return;
+    }
+    showOver(null, null);
+    commitScore(val);
   });
   scoreEl.addEventListener("keydown", ev => {
     if (ev.key === "Enter") {
       ev.preventDefault();
+      // don't move on past a held over-max score: it isn't saved
+      if (scoreEl.classList.contains("over")) {
+        overBox.querySelector(".ovr")?.focus();
+        return;
+      }
       const next = nextScoreInput(scoreEl);
       if (next) {
         next.focus(); next.select();
@@ -3499,9 +3629,20 @@ $("#export").addEventListener("click", async () => {
         `; course gradebook updated` : "") +
       `. Files are in ${s.out}` +
       (s.warnings && s.warnings.length ? ` — ${s.warnings.join("; ")}` : "") +
-      ". Click to dismiss.");
+      ". Click to dismiss. ");
+    const b = document.createElement("button");
+    b.className = "ghost";
+    b.textContent = "Open folder";
+    b.addEventListener("click", ev => { ev.stopPropagation(); openReturns(); });
+    $("#notice").appendChild(b);
   }, 1000);
 });
+
+async function openReturns() {
+  try { await api("/api/reveal", {}); }
+  catch (e) { notice("Return files: " + e.message); }
+}
+$("#returns").addEventListener("click", openReturns);
 
 // ------------------------------------------------------------------ init --
 
@@ -3519,6 +3660,7 @@ $("#export").addEventListener("click", async () => {
   if (CFG.grader) {
     $("#rubricbtn").style.display = "none";
     $("#export").style.display = "none";
+    $("#returns").style.display = "none";
     $("#gradebook").style.display = "none";
     $("#overview").style.display = "none";
     $("#home").style.display = "none";
@@ -3692,6 +3834,14 @@ __BASE__
   .remrow .meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .remrow button.rreview { color: var(--alert); border-color: var(--alert);
                            font-weight: 600; }
+  .remrow .rnew { font-size: .75rem; white-space: nowrap; flex-shrink: 0; }
+  .remrow .rnew.ok { color: var(--muted); }
+  .remrow .rnew.has { color: var(--bg); background: var(--accent);
+                      font-weight: 600; padding: .1rem .5rem;
+                      border-radius: 999px; }
+  .remrow button.rpull.hot { color: var(--accent);
+                             border-color: var(--accent); font-weight: 600; }
+  #hubremote .hubnew { color: var(--accent); font-weight: 600; }
   #remreview { margin: .9rem 0 1rem; padding: .7rem .8rem;
                background: var(--card-bg);
                border-left: 3px solid var(--alert); }
@@ -4404,6 +4554,7 @@ function renderRemote(st) {
     const h = $("#hubremote"), r = $("#remstat"), u = $("#remurl");
     if (h && r) h.innerHTML = esc(r.textContent) + (u && u.href && u.style.display !== "none"
       ? ` · <a href="${esc(u.href)}" target="_blank">open grading site ↗</a>` : "");
+    hubFresh();
   }, 0);
   const stat = $("#remstat");
   $("#remurl").style.display = st.url ? "" : "none";
@@ -4448,6 +4599,7 @@ function renderRemote(st) {
       <span class="meta">${a.units} submissions · <span class="${
         done ? "done" : ""}">${a.graded}/${a.total} graded</span>${
         a.created ? " · " + esc(a.created) : ""}</span>
+      <span class="rnew" data-name="${esc(a.name)}"></span>
       <button class="ghost rreview" data-name="${esc(a.name)}"
         style="display:none" title="Local and server grades differ — choose
         which to keep"></button>
@@ -4500,11 +4652,60 @@ async function refreshConflicts() {
     CONF[name] = {path: m.path, list};
     b.style.display = list.length ? "" : "none";
     b.textContent = `Review ${list.length}`;
+    showFresh(name, d && d.ok ? d.fresh : null);
   }
+  hubFresh();
   // a pull just finished with differences: show them straight away
   if (PULLED && CONF[PULLED] && CONF[PULLED].list.length) REVIEW = PULLED;
   PULLED = null;
   renderReview();
+}
+
+// "N new" beside Pull: students whose grades changed on the server since
+// the last pull (or the first push) of this assignment
+const FRESH = {};
+function showFresh(name, f) {
+  const row = [...document.querySelectorAll("#remrows .rnew")]
+    .find(x => x.dataset.name === name);
+  if (!row) return;
+  FRESH[name] = f;
+  const pull = row.parentElement.querySelector(".rpull");
+  row.className = "rnew";
+  pull?.classList.remove("hot");
+  if (!f) { row.textContent = ""; row.title = ""; return; }
+  const when = f.at ? new Date(f.at).toLocaleString([], {month: "short",
+    day: "numeric", hour: "numeric", minute: "2-digit"}) : "";
+  const since = f.basis === "local" ? "differ from your local grades"
+    : `changed on the server since your last ${f.basis}` +
+      (when ? ` (${when})` : "");
+  if (f.new) {
+    row.classList.add("has");
+    pull?.classList.add("hot");
+    row.textContent = `${f.new} new`;
+    row.title = `${f.new} student${f.new === 1 ? "'s" : "s'"} grades ` +
+      `${since}: pull to bring them in.`;
+  } else if (f.server_graded) {
+    row.classList.add("ok");
+    row.textContent = "✓ pulled";
+    row.title = "Nothing new on the server" + (f.basis === "local"
+      ? " — the server's grades match yours"
+      : ` since your last ${f.basis}` + (when ? ` (${when})` : "")) + ".";
+  } else {
+    row.textContent = ""; row.title = "";
+  }
+}
+// the Grading hub card: which assignments have grades waiting
+function hubFresh() {
+  const h = $("#hubremote");
+  if (!h) return;
+  h.querySelector(".hubnew")?.remove();
+  const hot = Object.entries(FRESH).filter(([, f]) => f && f.new)
+    .map(([n]) => n);
+  if (!hot.length) return;
+  const s = document.createElement("div");
+  s.className = "hubnew";
+  s.textContent = `New grades to pull: ${hot.join(", ")}`;
+  h.appendChild(s);
 }
 
 function openReview(name) { REVIEW = name; renderReview(); }
@@ -4581,7 +4782,8 @@ async function loadRemote(kick) {
   let st;
   try { st = await (await fetch("/api/remote")).json(); }
   catch (e) { return; }
-  if (st.configured && kick && !st.running && st.assignments == null) {
+  if (st.configured && kick && !st.running &&
+      (st.assignments == null || st.age == null || st.age > 120)) {
     remotePost("/api/remote/scan", {});
     return;
   }

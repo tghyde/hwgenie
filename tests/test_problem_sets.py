@@ -196,3 +196,15 @@ def test_candidates_skip_the_template_and_repos_without_problem_sets(tmp_path):
         (d / "course.yml").write_text("course: X\nsemester: Fall 2026\n")
         clones[repo] = d
     assert [c["repo"] for c in candidate_courses(clones)] == ["me/math101"]
+
+
+def test_scan_course_lists_newest_first(tmp_path):
+    """The set just handed out sits at the top, as on the course site."""
+    from hwgenie.problem_sets import scan_course
+    for n in (1, 2, 10):
+        d = tmp_path / "source" / "problem-sets" / f"ps{n:02d}"
+        d.mkdir(parents=True)
+        (d / f"ps{n:02d}.tex").write_text(
+            COMMANDS.replace("\\hwnumber{3}", f"\\hwnumber{{{n}}}"))
+    out = scan_course("tghyde/x", tmp_path)
+    assert [s["number"] for s in out["sets"]] == ["10", "2", "1"]

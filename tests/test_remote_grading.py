@@ -546,3 +546,66 @@ def test_push_never_sends_review_bookkeeping(grading_folder, cfg,
     rg.push(grading_folder, cfg)
     rs = next(c for c in calls if c[0] == "rsync")
     assert "/grades/.pull/" in rs and "/grades/.pre-pull/" in rs
+
+
+# ------------------------------------------------- what's new to pull --
+
+def test_grade_digest_counts_only_score_and_comments():
+    a = _gf({"1": (5, "Taj", {"updated": T1})}, T1)
+    b = _gf({"1": (5, "Trevor", {"updated": T2, "ai_draft": {"x": 1}})}, T2)
+    assert rg.grade_digest(a) == rg.grade_digest(b) != ""
+    c = _gf({"1": (4, "Taj", {})}, T1)
+    assert rg.grade_digest(c) != rg.grade_digest(a)
+    assert rg.grade_digest(_gf({"1": (None, "", {})}, T1)) == ""
+    assert rg.grade_digest({}) == ""
+
+
+def test_list_script_carries_the_digest_and_compiles():
+    assert "def grade_digest" in rg._LIST_SCRIPT
+    assert '"digests": digests' in rg._LIST_SCRIPT
+    compile(rg._LIST_SCRIPT, "<list>", "exec")
+
+
+def test_pull_status_counts_server_changes_since_the_last_pull(
+        grading_folder, cfg, monkeypatch):
+    server = {"Alice-A": _gf({"1": (3, "Taj", {})}, T1),
+              "Bob-B": _gf({"1": (2, "Taj", {})}, T1)}
+
+    def fake_run(cmd, log, input_text=None, timeout=600):
+        dest = Path(cmd[-1])
+        for slug, data in server.items():
+            (dest / f"{slug}.json").write_text(json.dumps(data))
+
+    monkeypatch.setattr(rg, "_run", fake_run)
+    digests = lambda: {s: rg.grade_digest(d) for s, d in server.items()}
+
+    # before any pull: compared with the local grades (none here)
+    st = rg.pull_status(grading_folder, digests())
+    assert st["basis"] == "local" and st["new"] == 2
+
+    rg.pull(grading_folder, cfg)
+    st = rg.pull_status(grading_folder, digests())
+    assert st == {"new": 0, "slugs": [], "basis": "pull",
+                  "at": st["at"], "server_graded": 2}
+
+    # a grader regrades Bob on the server; a local edit doesn't count
+    server["Bob-B"] = _gf({"1": (4, "Taj", {})}, T2)
+    store = GradeStore(grading_folder, load_rubric(grading_folder, 3))
+    store.update("Alice-A", 1, {"score": 5})
+    st = rg.pull_status(grading_folder, digests())
+    assert st["new"] == 1 and st["slugs"] == ["Bob-B"]
+
+    rg.pull(grading_folder, cfg)
+    assert rg.pull_status(grading_folder, digests())["new"] == 0
+
+
+def test_api_conflicts_reports_freshness(grading_folder, cfg, fresh_state):
+    name = rg.server_name(grading_folder)
+    rg.REMOTE.assignments = [{"name": name, "digests": {"Zed-Z": "abc"}}]
+    res, code = rg.api_get("/api/remote/conflicts",
+                           {"path": [str(grading_folder)]})
+    assert code == 200 and res["fresh"]["new"] == 1
+    rg.REMOTE.assignments = [{"name": name}]        # older server: no digests
+    res, _ = rg.api_get("/api/remote/conflicts",
+                        {"path": [str(grading_folder)]})
+    assert res["fresh"] is None

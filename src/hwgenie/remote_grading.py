@@ -36,6 +36,7 @@ never leaves this machine.  Server-side assignment names: a folder literally nam
 
 from __future__ import annotations
 
+import inspect
 import json
 import shutil
 import subprocess
@@ -49,11 +50,37 @@ from .grade import GradeError, MANIFEST_NAME
 CONFIG_PATH = Path.home() / ".hwgenie" / "remote.json"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 
-# runs on the server (its hwgenie venv) to describe each assignment
+def grade_digest(data) -> str:
+    """Fingerprint of one student's grade file as a pull sees it: the
+    score and comments of every part (stamps, grader names and AI drafts
+    don't count).  "" when nothing is graded.  Runs on the grading server
+    too (its source is sent with the list script), so it must stay
+    self-contained."""
+    import hashlib
+    import json
+    parts = (data or {}).get("parts") or {}
+    items = []
+    for k in sorted(parts, key=str):
+        p = parts[k] or {}
+        cm = [[c.get("anchor") or None, str(c.get("text", ""))]
+              for c in (p.get("comments") or []) if isinstance(c, dict)]
+        if p.get("score") is None and not cm:
+            continue
+        items.append([str(k), p.get("score"), cm])
+    if not items:
+        return ""
+    return hashlib.sha1(json.dumps(items, sort_keys=True)
+                        .encode("utf-8")).hexdigest()[:12]
+
+
+# runs on the server (its hwgenie venv) to describe each assignment;
+# "digests" (slug -> grade_digest) lets the instructor's app tell what is
+# new since the last pull without fetching the grades
 _LIST_SCRIPT = r"""
 import json, sys
 from pathlib import Path
 from hwgenie.grade import GradeStore, infer_n_parts, load_manifest, load_rubric
+""" + inspect.getsource(grade_digest) + r"""
 out = []
 root = Path(sys.argv[1])
 for d in sorted(p for p in root.iterdir() if p.is_dir()):
@@ -65,9 +92,17 @@ for d in sorted(p for p in root.iterdir() if p.is_dir()):
         n = infer_n_parts(m)
         store = GradeStore(d, load_rubric(d, n))
         g, t = store.progress([u["slug"] for u in units])
+        digests = {}
+        for f in sorted((d / "grades").glob("*.json")):
+            try:
+                dg = grade_digest(json.loads(f.read_text()))
+            except Exception:
+                continue
+            if dg:
+                digests[f.stem] = dg
         out.append({"name": d.name, "units": len(units),
                     "created": (m.get("created") or "")[:10],
-                    "graded": g, "total": t})
+                    "graded": g, "total": t, "digests": digests})
     except Exception as e:
         out.append({"name": d.name, "error": str(e)})
 print(json.dumps(out))
@@ -238,6 +273,10 @@ def push(folder: Path, cfg: dict, log=lambda s: None) -> str:
             excl += ["--exclude", "grades/"]
             log("server already has grades/ — leaving it untouched")
         _run(["rsync", "-rlt", "--delete", *excl, f"{stage}/", remote], log)
+        if not has_grades:
+            # the first push seeds the server with exactly these grades
+            save_synced(folder / "grades", dir_digests(folder / "grades"),
+                        "push")
     # touching the manifest makes a running grader server rebuild its
     # cached view of the assignment even when only submissions changed
     post = f"touch '{cfg['root']}/{name}/{MANIFEST_NAME}'"
@@ -274,6 +313,7 @@ def pull(folder: Path, cfg: dict, log=lambda s: None) -> str:
         _run(["rsync", "-rlt", f"{cfg['host']}:{cfg['root']}/{name}/grades/",
               f"{stage}/"], log)
         summary = merge_grades(stage, folder / "grades", log)
+        save_synced(folder / "grades", dir_digests(stage), "pull")
     log(pull_summary_line(name, summary))
     return name
 
@@ -296,6 +336,52 @@ PRE_PULL_DIR = ".pre-pull"     # inside grades/: local files a pull replaced
 PULL_DIR = ".pull"             # inside grades/: review bookkeeping (local)
 CONFLICTS_NAME = "conflicts.json"  # .pull/conflicts.json: parts to review
 DECISIONS_NAME = "decisions.json"  # .pull/decisions.json: review choices
+SYNCED_NAME = "synced.json"    # .pull/synced.json: server grades last seen
+
+
+def dir_digests(grades_dir: Path) -> dict:
+    """slug -> grade_digest for every graded ``<slug>.json`` in a folder."""
+    out = {}
+    for f in sorted(Path(grades_dir).glob("*.json")):
+        try:
+            dg = grade_digest(json.loads(f.read_text()))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if dg:
+            out[f.stem] = dg
+    return out
+
+
+def save_synced(grades_dir: Path, digests: dict, how: str) -> None:
+    """Remember what the server's grades were at this pull (or first
+    push), so the External grading page can show what is new since."""
+    _write_json(Path(grades_dir) / PULL_DIR / SYNCED_NAME,
+                {"at": _now(), "how": how, "digests": digests})
+
+
+def pull_status(folder: Path, server_digests: dict | None) -> dict:
+    """What the grading server has that this folder hasn't pulled yet:
+    the students whose server grades changed since the last pull.
+    Before the first pull under this scheme, the baseline is the local
+    grades themselves (``basis: "local"``)."""
+    grades_dir = Path(folder) / "grades"
+    synced = _read_json(grades_dir / PULL_DIR / SYNCED_NAME, None)
+    if isinstance(synced, dict) and isinstance(synced.get("digests"), dict):
+        base, basis, at = synced["digests"], synced.get("how") or "pull", \
+            synced.get("at")
+    else:
+        base, basis, at = dir_digests(grades_dir), "local", None
+    known: set = set()
+    if basis == "local":
+        # differences already flagged or reviewed in an earlier pull are
+        # not news
+        for name in (CONFLICTS_NAME, DECISIONS_NAME):
+            known |= set(_read_json(grades_dir / PULL_DIR / name, {}) or {})
+    server_digests = server_digests or {}
+    new = sorted(slug for slug, dg in server_digests.items()
+                 if dg and base.get(slug) != dg and slug not in known)
+    return {"new": len(new), "slugs": new, "basis": basis, "at": at,
+            "server_graded": sum(1 for dg in server_digests.values() if dg)}
 
 
 def _part_key(k: str):
@@ -663,7 +749,14 @@ def api_get(path: str, q: dict | None = None):
         if not (folder / MANIFEST_NAME).is_file():
             return {"ok": False,
                     "error": f"{folder} is not a grading folder"}, 400
-        return {"ok": True, "conflicts": list_conflicts(folder)}, 200
+        name = server_name(folder)
+        with REMOTE.lock:
+            entry = next((a for a in (REMOTE.assignments or [])
+                          if a.get("name") == name), None)
+        fresh = (pull_status(folder, entry.get("digests"))
+                 if entry and "digests" in entry else None)
+        return {"ok": True, "conflicts": list_conflicts(folder),
+                "fresh": fresh}, 200
     return None
 
 

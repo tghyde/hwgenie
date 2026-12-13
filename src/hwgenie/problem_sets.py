@@ -293,7 +293,9 @@ def scan_course(repo: str, clone: Path | None) -> dict:
             "due": m.due or "",
             "sync": classify_sync(rel, ours, theirs, dirty),
         })
-    sets.sort(key=lambda s: _number_key(s["number"]))
+    # Newest first, matching the course home page: the set just handed
+    # out sits at the top.  (Unnumbered sets sort to the very top.)
+    sets.sort(key=lambda s: _number_key(s["number"]), reverse=True)
     out["sets"] = sets
     return out
 

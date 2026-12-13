@@ -45,7 +45,55 @@ from . import late as late_mod
 from . import rubric as rubric_mod
 from datetime import datetime, timezone
 
-RETURN_DIR = "return"
+RETURN_DIR = "return"      # fallback: <grading folder>/return
+RETURNS_DIR = "returns"    # usual home: <course clone>/returns/<psNN>/
+RETURNS_IGNORE = ("# hwGenie return files (student grades and feedback).\n"
+                  "# Everything in this folder stays on this computer:\n"
+                  "# never committed, so never on GitHub or Overleaf.\n"
+                  "*\n")
+
+
+def assignment_name(folder: Path) -> str:
+    """grading-lab/math221/ps09/grading -> "ps09"."""
+    folder = Path(folder)
+    return (folder.parent.name
+            if folder.name == "grading" and folder.parent.name
+            else folder.name)
+
+
+def course_returns_dir(lab_course: Path) -> Path | None:
+    """``<course clone>/returns`` for a lab course folder
+    (grading-lab/math221 -> math221-fall2026/returns), or None when no
+    course clone sits next to the grading lab."""
+    from .collect import find_course_dir
+    clone = find_course_dir(None, Path(lab_course).resolve() / "_")
+    return clone / RETURNS_DIR if clone is not None else None
+
+
+def return_dir(folder: Path) -> Path:
+    """Where Export puts an assignment's return files: in the course
+    clone, ``math221-fall2026/returns/ps09/`` — one short hop from the
+    course — when the clone is next to the grading lab; otherwise the
+    grading folder's own ``return/``."""
+    folder = Path(folder).resolve()
+    returns = course_returns_dir(late_mod.course_dir(folder))
+    if returns is None:
+        return folder / RETURN_DIR
+    return returns / assignment_name(folder)
+
+
+def ensure_returns_ignored(out_dir: Path) -> None:
+    """Keep a course clone's returns/ out of git: a ``.gitignore`` of
+    ``*`` inside it hides the folder (itself included) from every commit,
+    whatever the repo's own .gitignore says."""
+    out_dir = Path(out_dir)
+    returns = out_dir.parent
+    if returns.name != RETURNS_DIR:
+        return
+    returns.mkdir(parents=True, exist_ok=True)
+    gi = returns / ".gitignore"
+    if not gi.is_file() or gi.read_text() != RETURNS_IGNORE:
+        gi.write_text(RETURNS_IGNORE)
 ZIP_NAME = "moodle-feedback.zip"
 
 SEG_RE = re.compile(r"\\begin\{solution\}HWGRADERBOX(\d+)\\end\{solution\}")
@@ -563,7 +611,11 @@ def build_feedback(folder: Path, out: Path | None = None, pdf: bool = False,
         from .grade_gui import GradingApp
         app = GradingApp(folder)
     app = scaled_view(app)
-    out_dir = Path(out) if out else app.folder / RETURN_DIR
+    if out:
+        out_dir = Path(out)
+    else:
+        out_dir = return_dir(app.folder)
+        ensure_returns_ignored(out_dir)
     title = _assignment_title(app)
     stmts, tmacros = _statement_segments(app)
     exported: list[str] = []
@@ -941,7 +993,9 @@ def add_parser(sub) -> None:
     p.add_argument("folder", nargs="?", default=".",
                    help="Grading folder (default: cwd).")
     p.add_argument("--out", type=Path, default=None,
-                   help="Output directory (default: <folder>/return).")
+                   help="Output directory (default: the course clone's "
+                        "returns/<assignment>/ — git-ignored — else "
+                        "<folder>/return).")
     p.add_argument("--pdf", action="store_true",
                    help="Also compile PDF feedback sheets (experimental; "
                         "the HTML is the primary feedback artifact).")

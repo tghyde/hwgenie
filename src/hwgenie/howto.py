@@ -186,6 +186,10 @@ __NAV__
       <b class="ui">Open grading site &#8599;</b> link. Progress shows
       live in the assignment&rsquo;s row here; everything anyone enters
       is labeled with their name.</li>
+    <li>A blue <b class="ui">N new</b> badge in a row (and &ldquo;New
+      grades to pull&rdquo; on the Grading page) means the graders have
+      changed N students&rsquo; grades since your last pull;
+      <b class="ui">&#10003; pulled</b> means there is nothing new.</li>
     <li>When grading is done, click <b class="ui">Pull grades</b> to
       merge their work into your local folder, part by part. The server
       only fills in parts that are empty locally &mdash; it never
@@ -218,7 +222,15 @@ __NAV__
   <p>Open the assignment under <b class="ui">Local Grading</b> (after
   pulling) and click <b class="ui">Export</b> in the header &mdash; or run
   <code>hwgenie return &lt;folder&gt;</code>. Everything lands in the
-  folder&rsquo;s <code>return/</code> directory:</p>
+  course repo, one folder per assignment &mdash; e.g.
+  <code>math221-fall2026/returns/ps09/</code> &mdash; and the
+  <b class="ui">Return files</b> button beside Export (or the
+  <b class="ui">Return files folder</b> link on the course gradebook)
+  opens it in Finder. The <code>returns/</code> folder carries its own
+  <code>.gitignore</code>, so none of it is ever committed, pushed to
+  GitHub or synced to Overleaf. (With no course clone next to the
+  grading lab, the files go in the grading folder&rsquo;s
+  <code>return/</code> instead.)</p>
   <ul>
     <li><code>moodle-feedback.zip</code> &mdash; per-student feedback
       pages for Moodle.</li>
