@@ -186,6 +186,24 @@ __NAV__
       <b class="ui">Open grading site &#8599;</b> link. Progress shows
       live in the assignment&rsquo;s row here; everything anyone enters
       is labeled with their name.</li>
+    <li><b>Anonymous grading</b> (on by default; the
+      <b class="ui">Anonymous</b> checkbox beside
+      <b class="ui">Push to server</b>, or <code>"anonymous": false</code>
+      in <code>~/.hwgenie/remote.json</code>): graders see
+      <em>Student-01, Student-02, &hellip;</em> in an order shuffled
+      afresh for every assignment. The push rewrites the server copy only
+      &mdash; names, <code>\yourname</code> and collaborators come out of
+      the tex, each PDF is rebuilt from that tex (so the title reads
+      &ldquo;Student 13&rdquo;), and the Moodle worksheet and a
+      reconstructed student&rsquo;s original tex stay home. The push log
+      lists anything left to check by eye (a name typed into an answer, a
+      PDF-only submission that can&rsquo;t be anonymized). The key never
+      leaves your Mac: the row&rsquo;s <b class="ui">Key</b> button shows
+      number &harr; student, your own hwGrader shows &ldquo;13 &middot;
+      Ahn-Chloe&rdquo; with a <b class="ui">Go to #</b> box, and a pull
+      maps the numbers back automatically. Each assignment keeps the
+      setting of its first push; one already on the server under real
+      names stays named.</li>
     <li>A blue <b class="ui">N new</b> badge in a row (and &ldquo;New
       grades to pull&rdquo; on the Grading page) means the graders have
       changed N students&rsquo; grades since your last pull;

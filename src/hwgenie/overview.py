@@ -60,6 +60,9 @@ def overview_data(app) -> dict:
     part_scores: dict[int, list[float]] = {n: [] for n in range(1, n_parts + 1)}
     part_comments = {n: 0 for n in range(1, n_parts + 1)}
     part_graders: dict[int, set] = {n: set() for n in range(1, n_parts + 1)}
+    from . import anon as anon_mod
+    adata = anon_mod.load(app.folder) or {}
+    anum = adata.get("map", {}) if adata.get("enabled") else {}
     for u in app.units:
         slug = u["slug"]
         data = app.store.load(slug)
@@ -89,7 +92,9 @@ def overview_data(app) -> dict:
                         .get("assignments", {}).get(key))
         units.append({
             "slug": slug, "moodle_id": mid,
-            "name": person.get("name") or display_name(slug),
+            # graders know an anonymous assignment's students by number
+            "name": (f"#{anum[slug]} · " if slug in anum else "")
+                    + (person.get("name") or display_name(slug)),
             "scores": scores, "graded": graded, "n_parts": n_parts,
             "complete": complete, "raw": raw, "ec": ec,
             "pct": _pct(raw, out_of) if complete else None,

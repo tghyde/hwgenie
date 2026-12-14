@@ -22,7 +22,10 @@ def cfg(tmp_path, monkeypatch):
     path = tmp_path / "remote.json"
     path.write_text(json.dumps({
         "host": "testhost", "root": "/srv/lab",
-        "url": "https://example.test/grading"}))
+        "url": "https://example.test/grading",
+        # the push tests below are about named pushes; anonymous ones
+        # have their own tests (test_anon.py)
+        "anonymous": False}))
     monkeypatch.setattr(rg, "CONFIG_PATH", path)
     return rg.load_config()
 

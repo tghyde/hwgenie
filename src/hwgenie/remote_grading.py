@@ -123,6 +123,8 @@ def load_config() -> dict | None:
     cfg.setdefault("python", "/opt/hwgenie/bin/python")
     cfg.setdefault("service", "hwgrader")
     cfg.setdefault("port", 8461)
+    # new pushes are graded anonymously unless remote.json says otherwise
+    cfg.setdefault("anonymous", True)
     return cfg
 
 
@@ -263,19 +265,59 @@ def _render_diagrams(folder: Path, log) -> None:
         log(f"note: diagrams not rendered ({e})")
 
 
-def push(folder: Path, cfg: dict, log=lambda s: None) -> str:
+def anonymity_for_push(folder: Path, cfg: dict, wanted: bool | None,
+                       log) -> dict:
+    """Decide (once per assignment) whether it is graded anonymously and
+    return its anon record.  An assignment already on the server under
+    real names stays named — converting it mid-grading would orphan the
+    graders' files and links.  Otherwise ``wanted`` (the Push row's
+    checkbox), else remote.json's "anonymous" (default on)."""
+    from . import anon
+    data = anon.load(folder)
+    if data is not None:
+        if wanted is not None and bool(wanted) != bool(data.get("enabled")):
+            log("note: this assignment was first pushed "
+                + ("anonymously" if data.get("enabled") else "with names")
+                + " — that stays as it is")
+        return data
+    name = server_name(folder)
+    on = (bool(wanted) if wanted is not None
+          else bool(cfg.get("anonymous", True)))
+    if on and _remote_exists(cfg, name, log):
+        data = {"enabled": False, "map": {},
+                "note": "already on the server with names before "
+                        "anonymous grading"}
+        log("note: this assignment is already on the server under real "
+            "names — it stays named")
+    else:
+        data = {"enabled": on, "map": {}}
+    anon.save(folder, data)
+    return data
+
+
+def push(folder: Path, cfg: dict, log=lambda s: None,
+         anonymous: bool | None = None) -> str:
     """Mirror a grading folder (minus return/) to the server; returns
-    the server-side assignment name."""
+    the server-side assignment name.  Anonymous assignments are rewritten
+    on the way (see anon.anonymize_stage)."""
+    from . import anon
     folder = Path(folder).resolve()
     if not (folder / MANIFEST_NAME).is_file():
         raise GradeError(f"{folder} is not a grading folder")
     name = server_name(folder)
+    adata = anonymity_for_push(folder, cfg, anonymous, log)
     _render_diagrams(folder, log)
     with tempfile.TemporaryDirectory(prefix="hwgenie-push-") as tmp:
         stage = Path(tmp) / "stage"
         shutil.copytree(folder, stage,
-                        ignore=shutil.ignore_patterns("return"))
+                        ignore=shutil.ignore_patterns(
+                            "return", anon.ANON_FILE, anon.CACHE_DIR))
         _bundle_template(stage, log, folder)
+        if adata.get("enabled"):
+            summ = anon.anonymize_stage(stage, folder, adata, log)
+            log(f"anonymous: {summ['pdfs']} PDF(s) rebuilt without names")
+            for w in summ["warnings"]:
+                log("check: " + w)
         # Once graders have started, the server's grades/ is the source
         # of truth: never overwrite it on a re-push (late additions,
         # rubric tweaks).  The first push seeds it; late.json holds the
@@ -304,6 +346,15 @@ def push(folder: Path, cfg: dict, log=lambda s: None) -> str:
     return name
 
 
+def _remote_exists(cfg: dict, name: str, log) -> bool:
+    try:
+        _run(["ssh", *SSH_OPTS, cfg["host"],
+              f"test -d '{cfg['root']}/{name}'"], log)
+        return True
+    except GradeError:
+        return False
+
+
 def _remote_has_grades(cfg: dict, name: str, log) -> bool:
     try:
         _run(["ssh", *SSH_OPTS, cfg["host"],
@@ -329,10 +380,49 @@ def pull(folder: Path, cfg: dict, log=lambda s: None) -> str:
         stage.mkdir()
         _run(["rsync", "-rlt", f"{cfg['host']}:{cfg['root']}/{name}/grades/",
               f"{stage}/"], log)
+        unanonymize_grades(folder, stage, log)
         summary = merge_grades(stage, folder / "grades", log)
         save_synced(folder / "grades", dir_digests(stage), "pull")
     log(pull_summary_line(name, summary))
     return name
+
+
+def unanonymize_grades(folder: Path, stage: Path, log=lambda s: None) -> None:
+    """Rename a pulled anonymous grades/ copy back to real slugs
+    (Student-13.json -> Ahn-Chloe.json).  A file with no key entry is
+    dropped with a note rather than merged under a number."""
+    from . import anon
+    data = anon.load(folder)
+    if not data or not data.get("enabled"):
+        return
+    back = anon.from_server(data)
+    for f in sorted(Path(stage).glob("*.json")):
+        slug = back.get(f.stem)
+        if slug is None:
+            log(f"{f.stem}: not in this assignment's anonymity key — skipped")
+            f.unlink()
+            continue
+        try:
+            g = json.loads(f.read_text())
+            if isinstance(g, dict):
+                g["slug"] = slug
+            (Path(stage) / f"{slug}.tmp").write_text(json.dumps(g))
+        except ValueError:
+            shutil.copyfile(f, Path(stage) / f"{slug}.tmp")
+        f.unlink()
+    for t in Path(stage).glob("*.tmp"):
+        t.rename(t.with_suffix(".json"))
+
+
+def server_digests_local(folder: Path, digests: dict | None) -> dict:
+    """The server list's digests keyed by real slugs."""
+    from . import anon
+    digests = digests or {}
+    data = anon.load(folder)
+    if not data or not data.get("enabled"):
+        return digests
+    back = anon.from_server(data)
+    return {back[k]: v for k, v in digests.items() if k in back}
 
 
 def pull_summary_line(name: str, summary: dict) -> str:
@@ -605,6 +695,12 @@ def list_conflicts(folder: Path) -> list[dict]:
                  for u in manifest.get("units", [])}
     except (GradeError, OSError, KeyError, ValueError):
         rubric, names = [], {}
+    from . import anon
+    adata = anon.load(folder)
+    if adata and adata.get("enabled"):
+        # graders know these students only by number: show both
+        for slug, n in adata.get("map", {}).items():
+            names[slug] = f"#{n} · {names.get(slug, slug)}"
     out: list[dict] = []
     changed = False
     for slug in sorted(conflicts):
@@ -696,6 +792,7 @@ class _State:
             return {
                 "configured": cfg is not None,
                 "host": (cfg or {}).get("host"),
+                "anonymous": bool((cfg or {}).get("anonymous", True)),
                 "url": (cfg or {}).get("url"),
                 "running": self.running,
                 "log": list(self.log),
@@ -770,10 +867,19 @@ def api_get(path: str, q: dict | None = None):
         with REMOTE.lock:
             entry = next((a for a in (REMOTE.assignments or [])
                           if a.get("name") == name), None)
-        fresh = (pull_status(folder, entry.get("digests"))
+        fresh = (pull_status(folder, server_digests_local(
+                     folder, entry.get("digests")))
                  if entry and "digests" in entry else None)
+        from . import anon
         return {"ok": True, "conflicts": list_conflicts(folder),
-                "fresh": fresh}, 200
+                "fresh": fresh, "anonymous": anon.enabled(folder)}, 200
+    if path == "/api/remote/key":
+        from . import anon
+        folder = Path(str(((q or {}).get("path") or [""])[0]))
+        if not (folder / MANIFEST_NAME).is_file():
+            return {"ok": False,
+                    "error": f"{folder} is not a grading folder"}, 400
+        return {"ok": True, **anon.key_rows(folder)}, 200
     return None
 
 
@@ -782,8 +888,10 @@ def api_post(path: str, data: dict):
         return REMOTE.start("scan", _do_scan)
     if path == "/api/remote/push":
         folder = Path(str(data.get("path", "")))
+        wanted = data.get("anonymous")
+        wanted = None if wanted is None else bool(wanted)
         return REMOTE.start(
-            "push", lambda cfg, log: push(folder, cfg, log))
+            "push", lambda cfg, log: push(folder, cfg, log, wanted))
     if path == "/api/remote/resolve":
         folder = Path(str(data.get("path", "")))
         if not (folder / MANIFEST_NAME).is_file():

@@ -378,6 +378,13 @@ class GradingApp:
     def state_payload(self) -> dict:
         slugs = [u["slug"] for u in self.units]
         ctx, late_err = self.late_context()
+        # anonymous external grading: the instructor's copy shows each
+        # student's number beside their name (the graders' copy has only
+        # numbers, and no anon.json)
+        from . import anon as anon_mod
+        adata = anon_mod.load(self.folder)
+        amap = (adata or {}).get("map", {}) if (adata or {}).get(
+            "enabled") else {}
         with self.lock:
             units = []
             for u in self.units:
@@ -393,6 +400,7 @@ class GradingApp:
                     "members": self.groups.get(u["slug"]),
                     "parts": data["parts"],
                     "late": ctx.payload(u) if ctx else None,
+                    "anon": amap.get(u["slug"]),
                 })
             graded, total = self.store.progress(slugs)
         late_summary = ctx.summary() if ctx else {"due": None}
@@ -407,6 +415,7 @@ class GradingApp:
             "progress": [graded, total],
             "units": units,
             "late": late_summary,
+            "anonymous": bool(amap),
         }
 
     def apply_grade(self, req: dict) -> dict:
@@ -2025,6 +2034,10 @@ __BASE__
     fill: var(--tikz-paper); }
   .tikz-figure [stroke='#fff'], .tikz-figure [stroke='#ffffff'] {
     stroke: var(--tikz-paper); }
+  .gotonum { padding: .45rem .6rem; border-bottom: 1px solid var(--border); }
+  .gotonum input { width: 100%; font: inherit; font-size: .85rem;
+    padding: .25rem .45rem; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); }
   input.score.over { border-color: var(--alert);
                      outline: 2px solid var(--alert); }
   .overmax { margin: .45rem 0 .2rem; font-size: .82rem; }
@@ -2113,6 +2126,14 @@ __BASE__
     overflow: hidden;   /* autosized to fit the text */
     border: 1px solid var(--border); min-height: 1.9rem;
   }
+  .pcomments .cview {
+    flex: 1; padding: .25rem .45rem; min-height: 1.9rem; cursor: text;
+    border: 1px solid transparent; white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .pcomments .cview:hover, .pcomments .cview:focus {
+    border-color: var(--border); outline: none; }
+  .pcomments .cview.empty { color: var(--muted); font-style: italic; }
   .pcomments .anchor {
     display: block; font: .72rem/1.4 ui-monospace, Menlo, monospace;
     color: var(--muted); white-space: nowrap; overflow: hidden;
@@ -2290,6 +2311,11 @@ async function api(path, body) {
 }
 
 function unit(slug) { return S.units.find(u => u.slug === slug); }
+// "13 · Ahn-Chloe" on an anonymously graded assignment (instructor only)
+function who(slug) {
+  const u = unit(slug);
+  return u && u.anon ? `${u.anon} · ${slug}` : slug;
+}
 function pdata(slug, n) { return unit(slug).parts[String(n)]; }
 function rlabel(n) { return S.rubric[n - 1].label; }
 function rmax(n) { return S.rubric[n - 1].max; }
@@ -2776,7 +2802,7 @@ function partPanel(slug, n, opts) {
     ? ` <span class="ecbadge" title="Extra credit — not part of the
         assignment total; exported separately for Moodle">EC</span>` : "";
   const headLeft = opts && opts.who
-    ? `<span class="nm">${esc(slug)}</span>${ec}${badges(u)} ${collab}`
+    ? `<span class="nm">${esc(who(slug))}</span>${ec}${badges(u)} ${collab}`
     : `<span class="plabel">${esc(rlabel(n))}</span>${ec}`;
   el.innerHTML = `
     <div class="part-head${opts && opts.who ? " who" : ""}">
@@ -3127,7 +3153,26 @@ function autosize(t, retried) {
 
 function focusComment(el, idx) {
   const ta = el.querySelector(`.pcomments textarea[data-ci="${idx}"]`);
-  if (ta) { ta.focus(); scrollPaneTo($("#main"), ta, "nearest"); }
+  if (ta) {
+    editComment(ta);
+    ta.focus();
+    scrollPaneTo($("#main"), ta, "nearest");
+  }
+}
+
+// A comment shows rendered — math typeset exactly as the student's
+// feedback page will show it — except while it is being edited, when the
+// raw TeX textarea takes its place.
+function commentView(view, text, macros) {
+  view.classList.toggle("empty", !text.trim());
+  view.textContent = text.trim() ? text : "(empty — click to write)";
+  if (text.trim()) typeset(view, macros);
+}
+function editComment(ta) {
+  const view = ta.previousElementSibling;
+  if (view && view.classList.contains("cview")) view.style.display = "none";
+  ta.style.display = "";
+  autosize(ta);
 }
 
 function renderComments(el, slug, n) {
@@ -3138,8 +3183,10 @@ function renderComments(el, slug, n) {
   if (comments.length) {
     html += "<ol>" + comments.map((c, i) => `
       <li><div class="crow">
-        <textarea data-ci="${i}" rows="1"
-          placeholder="comment text">${esc(c.text)}</textarea>
+        <div class="cview" data-ci="${i}" tabindex="0"
+          title="Click to edit (TeX)"></div>
+        <textarea data-ci="${i}" rows="1" style="display:none"
+          placeholder="comment text — $math$ renders">${esc(c.text)}</textarea>
         <button class="del" data-ci="${i}" title="delete comment">✕</button>
       </div>${c.anchor ? `<span class="anchor" title="${esc(c.anchor)}">⚓ ${esc(c.anchor)}</span>` : ""}
       </li>`).join("") + "</ol>";
@@ -3153,8 +3200,30 @@ function renderComments(el, slug, n) {
 
   // Handlers read the model fresh at event time (never a captured array):
   // a completed autosave must not strand them on stale objects.
+  const macros = (P[slug + "|" + n] || {}).macros || {};
+  box.querySelectorAll(".cview").forEach(v => {
+    commentView(v, comments[Number(v.dataset.ci)].text, macros);
+    const edit = ev => {
+      if (ev.target.closest && ev.target.closest("a")) return;
+      const t = v.nextElementSibling;
+      editComment(t);
+      t.focus();
+      t.setSelectionRange(t.value.length, t.value.length);
+    };
+    v.addEventListener("click", edit);
+    v.addEventListener("keydown", ev => {
+      if (ev.key === "Enter") { ev.preventDefault(); edit(ev); }
+    });
+  });
   box.querySelectorAll("textarea").forEach(t => {
-    autosize(t);
+    // leaving the editor shows the comment rendered again
+    t.addEventListener("blur", () => {
+      const v = t.previousElementSibling;
+      if (!v || !v.classList.contains("cview")) return;
+      commentView(v, t.value, (P[slug + "|" + n] || {}).macros || {});
+      t.style.display = "none";
+      v.style.display = "";
+    });
     t.addEventListener("input", () => {
       autosize(t);
       const cs = pdata(slug, n).comments;
@@ -3163,7 +3232,7 @@ function renderComments(el, slug, n) {
     });
     // Enter finishes the comment; Shift+Enter makes a new line
     t.addEventListener("keydown", ev => {
-      if (ev.key === "Enter" && !ev.shiftKey) {
+      if ((ev.key === "Enter" && !ev.shiftKey) || ev.key === "Escape") {
         ev.preventDefault();
         t.blur();
       }
@@ -3341,7 +3410,7 @@ function badges(u) {
 
 function unitHeader(u, buttons) {
   let h = `<div class="stuhead"><div class="sturow">
-    <h2>${esc(u.slug)}</h2>${badges(u)}
+    <h2>${esc(who(u.slug))}</h2>${badges(u)}
     <span class="sp"></span>${buttons || ""}</div>`;
   if (u.members)
     h += `<div class="collab">Members: ${u.members.map(esc).join(", ")}</div>`;
@@ -3432,7 +3501,10 @@ document.addEventListener("click", async e => {
 
 function renderSidebarStudents() {
   const sb = $("#sidebar");
-  sb.innerHTML = S.units.map(u => {
+  const goto = S.anonymous ? `<div class="gotonum"><input id="gotonum"
+      type="text" inputmode="numeric" placeholder="Go to #"
+      title="Graders know students by number: type one to open that student"></div>` : "";
+  sb.innerHTML = goto + S.units.map(u => {
     const done = gradedCount(u);
     const star = u.tex_source === "reconstructed" ? "*" :
                  (!u.tex ? "†" : "");
@@ -3440,7 +3512,7 @@ function renderSidebarStudents() {
       ? ` <span class="ltdot${u.late.hold ? " hold" : ""}" title="${esc(u.late.late_text)} late — ${esc(u.late.label)}">L</span>` : "";
     return `<div class="stu${u.slug === curSlug ? " active" : ""}"
       data-slug="${esc(u.slug)}">
-      <span class="nm">${esc(u.slug)}${star}${late}</span>
+      <span class="nm">${esc(who(u.slug))}${star}${late}</span>
       <span class="ct${done === S.n_parts ? " done" : ""}">${done}/${S.n_parts}</span>
     </div>`;
   }).join("") + `<div style="padding:.5rem .7rem;font-size:.72rem;
@@ -3448,6 +3520,14 @@ function renderSidebarStudents() {
     <span class="ltdot">L</span> late</div>`;
   sb.querySelectorAll(".stu").forEach(row => {
     row.addEventListener("click", () => showStudent(row.dataset.slug));
+  });
+  const g = $("#gotonum");
+  if (g) g.addEventListener("keydown", ev => {
+    if (ev.key !== "Enter") return;
+    const n = parseInt(g.value.replace(/\D/g, ""), 10);
+    const u = S.units.find(x => x.anon === n);
+    if (u) showStudent(u.slug);
+    else { g.value = ""; g.placeholder = `no #${n}`; }
   });
 }
 
@@ -3461,7 +3541,7 @@ function showStudent(slug) {
   ).join("");
   main.innerHTML = `
     <div id="stunav-wrap"><div id="stunav">
-      <span class="nm">${esc(slug)}</span>
+      <span class="nm">${esc(who(slug))}</span>
       ${jumps}
       <button class="ghost" id="totop" title="Back to top">↑ Top</button>
     </div></div>` +
@@ -3934,6 +4014,21 @@ __BASE__
   .remrow button.rreview { color: var(--alert); border-color: var(--alert);
                            font-weight: 600; }
   .remrow .rnew { font-size: .75rem; white-space: nowrap; flex-shrink: 0; }
+  .remrow .ranon { font-size: .7rem; letter-spacing: .04em;
+    text-transform: uppercase; color: var(--muted);
+    border: 1px solid var(--border); padding: .05rem .4rem;
+    white-space: nowrap; flex-shrink: 0; }
+  #remkey { margin: .9rem 0 1rem; padding: .7rem .8rem;
+            background: var(--card-bg); border-left: 3px solid var(--accent); }
+  #remkey .revhead { display: flex; align-items: center; gap: .5rem; }
+  #remkey .revhead .grow { flex: 1; }
+  #remkey input[type=search] { font: inherit; font-size: .8rem;
+    padding: .2rem .4rem; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--border); width: 11rem; }
+  #remkey table.keytab th[data-sort] { cursor: pointer; }
+  #remkey .muted { color: var(--muted); font-size: .8em; }
+  .anonchk { font-size: .82rem; white-space: nowrap; display: flex;
+             align-items: center; gap: .3rem; }
   .remrow .rnew.ok { color: var(--muted); }
   .remrow .rnew.has { color: var(--bg); background: var(--accent);
                       font-weight: 600; padding: .1rem .5rem;
@@ -4188,8 +4283,24 @@ __NAV__
         <th>Local (this Mac)</th><th>Server (graders)</th><th></th></tr>
       </thead><tbody id="revrows"></tbody></table>
     </div>
+    <div id="remkey" style="display:none">
+      <div class="revhead"><b id="keytitle"></b><span class="grow"></span>
+        <input id="keyfind" type="search" placeholder="find # or name">
+        <button class="ghost" id="keycopy">Copy</button>
+        <button class="ghost" id="keycsv">Download CSV</button>
+        <button class="ghost" id="keyclose">Close</button></div>
+      <p class="hint">Graders see these students only by number, in this
+      shuffled order; each assignment has its own numbering. The key stays
+      on this Mac (<code>anon.json</code> in the grading folder) &mdash; it
+      is never pushed. Click a column to sort.</p>
+      <table class="rev keytab"><thead><tr><th data-sort="n">#</th>
+        <th data-sort="name">Student</th><th data-sort="slug">Folder</th>
+      </tr></thead><tbody id="keyrows"></tbody></table>
+    </div>
     <div class="manual" id="rempush" style="display:none">
       <select id="pushsel"></select>
+      <label class="anonchk" title="Graders see numbered students (Student-01, …) in a shuffled order; names, the PDF's name and collaborators are removed from the server copy. Decided at an assignment's first push.">
+        <input type="checkbox" id="pushanon" checked> Anonymous</label>
       <button id="pushbtn">Push to server</button>
     </div>
     <p class="hint" id="remhint" style="display:none">Push mirrors a local
@@ -4659,6 +4770,11 @@ function renderRemote(st) {
   $("#remurl").style.display = st.url ? "" : "none";
   if (st.url) $("#remurl").href = st.url;
   $("#remhint").style.display = st.configured ? "" : "none";
+  if (!renderRemote.anonSet && st.configured) {
+    // the default for new pushes comes from remote.json ("anonymous")
+    $("#pushanon").checked = st.anonymous !== false;
+    renderRemote.anonSet = true;
+  }
   const busy = !!st.running;
   $("#remrefresh").disabled = busy;
   $("#pushbtn").disabled = busy;
@@ -4698,6 +4814,10 @@ function renderRemote(st) {
       <span class="meta">${a.units} submissions · <span class="${
         done ? "done" : ""}">${a.graded}/${a.total} graded</span>${
         a.created ? " · " + esc(a.created) : ""}</span>
+      <span class="ranon" data-name="${esc(a.name)}" style="display:none"
+        title="Graded anonymously: graders see numbered students">Anonymous</span>
+      <button class="ghost rkey" data-name="${esc(a.name)}"
+        style="display:none" title="Who is who: number ↔ student">Key</button>
       <span class="rnew" data-name="${esc(a.name)}"></span>
       <button class="ghost rreview" data-name="${esc(a.name)}"
         style="display:none" title="Local and server grades differ — choose
@@ -4712,6 +4832,8 @@ function renderRemote(st) {
     b.addEventListener("click", () => pullRemote(b.dataset.name)));
   rows.querySelectorAll(".rreview").forEach(b =>
     b.addEventListener("click", () => openReview(b.dataset.name)));
+  rows.querySelectorAll(".rkey").forEach(b =>
+    b.addEventListener("click", () => openKey(b.dataset.name)));
   if (!busy) refreshConflicts();
   rows.querySelectorAll(".rview").forEach(b =>
     b.addEventListener("click", () => {
@@ -4752,6 +4874,10 @@ async function refreshConflicts() {
     b.style.display = list.length ? "" : "none";
     b.textContent = `Review ${list.length}`;
     showFresh(name, d && d.ok ? d.fresh : null);
+    const anon = !!(d && d.ok && d.anonymous);
+    const row = b.parentElement;
+    row.querySelector(".ranon").style.display = anon ? "" : "none";
+    row.querySelector(".rkey").style.display = anon ? "" : "none";
   }
   hubFresh();
   // a pull just finished with differences: show them straight away
@@ -4808,6 +4934,66 @@ function hubFresh() {
 }
 
 function openReview(name) { REVIEW = name; renderReview(); }
+
+// --------------------------------------------- anonymity key (# ↔ name) --
+let KEY = null, KEYSORT = "n";
+async function openKey(name) {
+  const m = ((SCAN && SCAN.folders) || []).find(f => srvName(f.path) === name);
+  if (!m) return;
+  let d;
+  try {
+    d = await (await fetch("/api/remote/key?path=" +
+                           encodeURIComponent(m.path))).json();
+  } catch (e) { return; }
+  if (!d.ok || !d.enabled) return;
+  KEY = {name, rows: d.rows};
+  $("#keytitle").textContent = `${name}: anonymity key (${d.rows.length} students)`;
+  $("#keyfind").value = "";
+  $("#remkey").style.display = "";
+  renderKey();
+  $("#remkey").scrollIntoView({block: "nearest"});
+}
+function renderKey() {
+  if (!KEY) return;
+  const q = $("#keyfind").value.trim().toLowerCase().replace(/^#/, "");
+  const rows = KEY.rows.filter(r => !q || String(r.n) === q ||
+      r.label.toLowerCase().includes(q) || r.name.toLowerCase().includes(q) ||
+      r.slug.toLowerCase().includes(q))
+    .sort((a, b) => KEYSORT === "n" ? a.n - b.n
+      : String(a[KEYSORT]).localeCompare(String(b[KEYSORT])));
+  $("#keyrows").innerHTML = rows.map(r => `<tr><td><b>${r.n}</b>
+      <span class="muted">${esc(r.label)}</span></td>
+    <td>${esc(r.name)}</td><td class="muted">${esc(r.slug)}</td></tr>`)
+    .join("") || '<tr><td colspan="3" class="muted">no match</td></tr>';
+}
+function keyCsv() {
+  return "number,server_name,student,folder\n" + KEY.rows
+    .slice().sort((a, b) => a.n - b.n)
+    .map(r => [r.n, r.label, r.name, r.slug]
+      .map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
+}
+$("#keyfind")?.addEventListener("input", renderKey);
+$("#keyclose")?.addEventListener("click", () => {
+  KEY = null; $("#remkey").style.display = "none";
+});
+document.querySelectorAll("#remkey th[data-sort]").forEach(th =>
+  th.addEventListener("click", () => { KEYSORT = th.dataset.sort; renderKey(); }));
+$("#keycopy")?.addEventListener("click", async () => {
+  if (!KEY) return;
+  const txt = KEY.rows.slice().sort((a, b) => a.n - b.n)
+    .map(r => `${r.n}\t${r.name}\t${r.slug}`).join("\n");
+  try { await navigator.clipboard.writeText(txt);
+        $("#keycopy").textContent = "Copied"; }
+  catch (e) { $("#keycopy").textContent = "Copy failed"; }
+  setTimeout(() => $("#keycopy").textContent = "Copy", 1500);
+});
+$("#keycsv")?.addEventListener("click", () => {
+  if (!KEY) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([keyCsv()], {type: "text/csv"}));
+  a.download = `${KEY.name}-anonymity-key.csv`;
+  a.click();
+});
 
 function sideCell(side, other, max) {
   const fmt = v => v == null ? "—" : String(v);
@@ -4929,12 +5115,17 @@ $("#remrefresh")?.addEventListener("click",
 $("#pushbtn")?.addEventListener("click", () => {
   const p = $("#pushsel").value;
   if (!p) return;
-  if (!confirm(`Push "${srvName(p)}" to the grading server?\n\nThis ` +
+  const anon = $("#pushanon").checked;
+  if (!confirm(`Push "${srvName(p)}" to the grading server` +
+      (anon ? " anonymously?\n\nIf this is its first push, graders will " +
+       "see numbered students in a shuffled order (names, the PDFs' names " +
+       "and collaborators removed); an assignment already pushed keeps " +
+       "its setting." : "?") + "\n\nThis " +
       "mirrors the local folder — grades included — over the " +
       "server copy. If the graders have entered work you haven't " +
       "pulled yet, pull first."))
     return;
-  remotePost("/api/remote/push", {path: p});
+  remotePost("/api/remote/push", {path: p, anonymous: $("#pushanon").checked});
 });
 
 /*/LOCAL-ONLY*/
