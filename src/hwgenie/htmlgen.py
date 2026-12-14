@@ -12,7 +12,7 @@ import re
 import textwrap
 import unicodedata
 from collections import defaultdict
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from pylatexenc.latexwalker import (
     LatexCharsNode,
@@ -25,6 +25,7 @@ from pylatexenc.latexwalker import (
 )
 
 from . import texscan
+from .extensions import Extension, handler_tables
 
 
 def esc(s: str) -> str:
@@ -150,8 +151,14 @@ class HtmlConverter:
     def __init__(self, text: str, include_solutions: bool = True,
                  section: Optional[str] = None, extra_preamble: str = "",
                  tikz_svgs: Optional[Dict[int, str]] = None,
-                 copy_code: bool = False):
+                 copy_code: bool = False,
+                 extensions: Sequence[Extension] = ()):
         self.text = text
+        # Elements added from outside the converter (see extensions.py), and
+        # the names of the extensions that handled something on this page.
+        self.extensions = list(extensions)
+        self._ext_macros, self._ext_envs = handler_tables(self.extensions)
+        self.used_extensions: List[str] = []
         # Give each code listing a Copy button (pages built by render_page,
         # which carries the button's script and style).
         self.copy_code = copy_code
@@ -281,7 +288,9 @@ class HtmlConverter:
 
     def convert_fragment(self, s: str) -> str:
         """Convert a standalone LaTeX fragment; returns inline-ish HTML."""
-        sub = HtmlConverter(s, self.include_solutions, self.section)
+        sub = HtmlConverter(s, self.include_solutions, self.section,
+                            extensions=self.extensions)
+        sub.used_extensions = self.used_extensions
         sub.labels = self.labels
         sub.label_anchors = self.label_anchors
         nodes = texscan.parse_nodes(texscan.mask_verbatim(s))
@@ -377,6 +386,30 @@ class HtmlConverter:
             return self.env(nodes, i, flow)
         return i + 1
 
+    # ------------------------------------------------------------ extensions
+
+    @property
+    def collecting(self) -> bool:
+        """True during the first pass, which only gathers \\label targets."""
+        return self._collecting
+
+    def raw(self, node) -> str:
+        """A node's source text."""
+        return self.text[node.pos : node.pos + node.len]
+
+    def macro_args(self, nodes, i: int, count: int) -> Tuple[List, int]:
+        """Up to `count` argument groups of the macro at nodes[i], and the
+        index of the node after them."""
+        return self._macro_args(nodes, i, count)
+
+    def _extension(self, hit, *args):
+        """Run an extension's handler; NotImplemented when it declines."""
+        ext, handler = hit
+        out = handler(self, *args)
+        if out is not NotImplemented and ext.name not in self.used_extensions:
+            self.used_extensions.append(ext.name)
+        return out
+
     # ---------------------------------------------------------------- macros
 
     def _parsed_group_args(self, n: LatexMacroNode) -> List:
@@ -447,6 +480,11 @@ class HtmlConverter:
         n = nodes[i]
         name = n.macroname
 
+        hit = self._ext_macros.get(name)
+        if hit is not None:
+            j = self._extension(hit, nodes, i, flow)
+            if j is not NotImplemented:
+                return i + 1 if j is None else j
         if name == "\\":
             flow.inline("<br>")
             return i + 1
@@ -747,6 +785,9 @@ class HtmlConverter:
         n = nodes[i]
         name = n.environmentname
 
+        hit = self._ext_envs.get(name)
+        if hit is not None and self._extension(hit, n, flow) is not NotImplemented:
+            return i + 1
         if name == "document":
             self.walk(n.nodelist, flow)
         elif name == "problem":
@@ -1568,6 +1609,11 @@ def _nowrap_ties(html: str) -> str:
     return "".join(
         p if i % 2 else text_only(p)
         for i, p in enumerate(_TIE_OPAQUE_RE.split(html)))
+
+
+def anchor_slug(s: Optional[str]) -> str:
+    """The form a number or title takes inside an element id."""
+    return _anchor_slug(s)
 
 
 def _anchor_slug(s: Optional[str]) -> str:

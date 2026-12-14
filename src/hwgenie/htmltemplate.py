@@ -1073,6 +1073,8 @@ def render_page(
     banner: str = "",
     due: str = "",
     toc: str = "",
+    head_extra: str = "",   # markup added to <head> (renderer extensions)
+    body_end: str = "",     # markup added before </body>
 ) -> str:
     badge = '<div><span class="badge">Solutions</span></div>' if solutions else ""
     due_html = (
@@ -1108,6 +1110,7 @@ def render_page(
 {katex_block(macros_json)}
 <style>{theme}{CSS}{NAV_CSS}</style>
 {css_link}
+{head_extra}
 </head>
 <body>
 {THEME_TOGGLE_HTML}
@@ -1124,6 +1127,7 @@ def render_page(
 {TOC_JS if toc else ""}
 {COPY_CODE_JS}
 {THEME_TOGGLE_JS}
+{body_end}
 </body>
 </html>
 """

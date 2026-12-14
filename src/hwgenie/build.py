@@ -14,9 +14,10 @@ import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Union
 
 from . import compile as texcompile
+from . import extensions as rext
 from . import texscan, tikzsvg, transforms
 from .courseconfig import find_course_config, lesson_labels, load_course_config
 from .htmlgen import HtmlConverter
@@ -235,7 +236,24 @@ def build_html(
     favicon: str = "",
     banner: str = "",
     tikz_inputs: Optional[Path] = None,
+    converter: Optional[type] = None,
+    extensions: Sequence[Union[str, rext.Extension]] = (),
 ) -> None:
+    """Write one HTML page.
+
+    `converter` is the HtmlConverter subclass to convert with, for a kind
+    of document numbered or laid out differently.  `extensions` adds
+    elements the converter does not know (see extensions.py); the ones
+    named in course.yml's ``extensions:`` are added after them.
+    """
+    cfg_path = find_course_config(source_dir)
+    cfg = load_course_config(cfg_path) if cfg_path else {}
+    exts: List[rext.Extension] = []
+    for item in list(extensions) + rext.config_names(cfg):
+        try:
+            exts = rext.resolve(exts + [item])
+        except rext.ExtensionError as e:
+            result.warnings.append(str(e))
     # An explicit \setcounter{section}{N} wins over the assignment number
     # (some lessons deliberately use a different theorem-numbering base).
     sec_m = re.search(r"\\setcounter\{section\}\{(\d+)\}", variant_text)
@@ -245,11 +263,13 @@ def build_html(
     )
     if tikz_warning:
         result.warnings.append(tikz_warning)
-    conv = HtmlConverter(variant_text, include_solutions=include_solutions,
-                         section=section, extra_preamble=extra_preamble,
-                         tikz_svgs=tikz_svgs, copy_code=True)
+    conv = (converter or HtmlConverter)(
+        variant_text, include_solutions=include_solutions,
+        section=section, extra_preamble=extra_preamble,
+        tikz_svgs=tikz_svgs, copy_code=True, extensions=exts)
     body = conv.convert()
     result.warnings.extend(sorted(set(conv.warnings)))
+    head_extra, body_end = rext.assets(exts, conv.used_extensions)
 
     label = {"lesson": f"{meta.lesson_label} {meta.number}",
              "syllabus": "",
@@ -307,6 +327,8 @@ def build_html(
         banner=banner,
         due="" if solutions_page else latex_plain(meta.due or ""),
         toc=toc,
+        head_extra=head_extra,
+        body_end=body_end,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(page, encoding="utf-8")
