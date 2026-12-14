@@ -21,6 +21,7 @@ from . import extensions as rext
 from . import texscan, tikzsvg, transforms
 from .courseconfig import find_course_config, lesson_labels, load_course_config
 from .htmlgen import HtmlConverter
+from .examplegallery import enhance_page, group_examples
 from .htmltemplate import DEFAULT_THEME_CSS, render_page, scrollbar_html, toc_html
 from .katexmacros import extract_macros
 from .metadata import Metadata, latex_plain, parse_metadata
@@ -270,6 +271,7 @@ def build_html(
     body = conv.convert()
     result.warnings.extend(sorted(set(conv.warnings)))
     head_extra, body_end = rext.assets(exts, conv.used_extensions)
+    body, has_gallery = group_examples(body, cfg.get("example_galleries", ""))
 
     label = {"lesson": f"{meta.lesson_label} {meta.number}",
              "syllabus": "",
@@ -331,6 +333,8 @@ def build_html(
         body_end=body_end,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if has_gallery:
+        page = enhance_page(page)
     out_path.write_text(page, encoding="utf-8")
 
     img_dest = image_dir if image_dir is not None else out_path.parent

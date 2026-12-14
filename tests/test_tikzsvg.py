@@ -191,3 +191,57 @@ def test_figure_embedded_tikz_uses_svg():
     assert '<span class="nw">Figure 1:</span></span> A wheel</figcaption>' in html
     assert '<figure class="fig" id="figure-1">' in html
     assert "see the PDF" not in html
+
+
+@pytest.mark.skipif(not tikzsvg.available(), reason="latex/dvisvgm not found")
+def test_figures_between_example_paragraphs(tmp_path):
+    """A captioned picture in a boxed example must not lose any diagrams."""
+    from hwgenie.examplegallery import group_examples
+
+    text = r"""\documentclass{article}
+\usepackage{amsthm}
+\usepackage{float}
+\usepackage[skins,breakable]{tcolorbox}
+\newtheorem{example}{Example}
+\tcolorboxenvironment{example}{breakable}
+\begin{document}
+\begin{figure}[H]
+\begin{tikzpicture}\draw (0,0) -- (1,0);\end{tikzpicture}
+\caption{Outside the gallery.}\label{fig:outside}
+\end{figure}
+\subsection*{Gallery}
+\begin{example}[Tree]
+Before the inline figure.
+
+\begin{figure}[H]
+\begin{tikzpicture}\draw (0,0) -- (0,2);\end{tikzpicture}
+\caption{Inside the example.}\label{fig:inside}
+\end{figure}
+
+After the inline figure. See Figure~\ref{fig:inside}.
+\end{example}
+\begin{example}[Next]
+The next example.
+\begin{figure}[H]
+\begin{tikzpicture}\draw (0,0) -- (3,0);\end{tikzpicture}
+\caption{Inside the next example.}\label{fig:next}
+\end{figure}
+\end{example}
+\end{document}
+"""
+    svgs, warning = tikzsvg.render_document(text, workdir=tmp_path)
+    assert warning is None
+    assert list(svgs) == tikzsvg.tikz_positions(text)
+    assert len(svgs) == 3
+    conv = HtmlConverter(text, tikz_svgs=svgs)
+    body, changed = group_examples(conv.convert(), 'sec-gallery')
+    assert changed
+    assert not conv.warnings
+    assert body.count('<svg') == 3
+    # Preserve source order, figure numbering, cross-references and slide ownership.
+    assert body.index('figure-1') < body.index('data-example-gallery')
+    assert (body.index('Before the inline figure.') < body.index('id="figure-2"')
+            < body.index('After the inline figure.') < body.index('data-example-title="Next"')
+            < body.index('id="figure-3"'))
+    assert 'href="#figure-2"' in body
+    assert 'see the PDF' not in body
