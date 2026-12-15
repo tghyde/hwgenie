@@ -776,3 +776,27 @@ def test_push_renders_diagrams_first(grading_folder, monkeypatch):
     rg._render_diagrams(grading_folder, log.append)
     assert (grading_folder / TIKZ_CACHE).is_file()
     assert any("2 diagram(s)" in l for l in log)
+
+
+def test_concurrent_requests_never_see_an_empty_diagram_map(
+        grading_folder, monkeypatch):
+    """The page asks for problems and parts at the same moment; a thread
+    arriving while the diagrams load must wait, not cache placeholders."""
+    import threading
+    import time as _time
+    import hwgenie.grade_gui as gg
+    _tikz_template(grading_folder)
+
+    def slow(folder, template):
+        _time.sleep(0.3)
+        return {TIKZ_STMT: "<svg>x</svg>"}
+    monkeypatch.setattr(gg, "load_or_render_tikz", slow)
+    app = gg.GradingApp(grading_folder)
+    got = []
+    ts = [threading.Thread(target=lambda: got.append(
+        len(app.tikz_map()))) for _ in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert got == [1, 1, 1, 1]

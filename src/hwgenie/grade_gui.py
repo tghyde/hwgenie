@@ -261,6 +261,7 @@ class GradingApp:
         self._pdfmaps: dict[str, dict] = {}
         self._problems: dict | None = None
         self._tikz: dict | None = None       # tikz source -> svg markup
+        self._tikz_lock = threading.Lock()
         self._tmpl_labels: dict = {}   # \label targets from the template
         self._course_preamble: str | None = None
         self.export_state: dict = {"running": False, "error": None,
@@ -454,11 +455,15 @@ class GradingApp:
         see-the-PDF placeholder)."""
         if self._tikz is not None:
             return self._tikz
-        self._tikz = {}
-        path = self.template_path()
-        if path is None:
-            return self._tikz
-        self._tikz = load_or_render_tikz(self.folder, path)
+        # one loader at a time, and nothing cached until it is done: the
+        # page asks for problems and parts at once, and a second thread
+        # must never see a half-built (empty) map — it would cache the
+        # problems with see-the-PDF placeholders
+        with self._tikz_lock:
+            if self._tikz is None:
+                path = self.template_path()
+                self._tikz = (load_or_render_tikz(self.folder, path)
+                              if path is not None else {})
         return self._tikz
 
     def tikz_svgs_for(self, tex: str) -> dict:
@@ -1795,7 +1800,7 @@ GRADER_PAGE = r"""<!doctype html>
 <style>
 __BASE__
   header {
-    display: flex; align-items: center; gap: .8rem; flex-wrap: wrap;
+    display: flex; align-items: center; gap: .8rem; flex-wrap: nowrap;
     padding: .5rem 1rem; background: var(--bar-bg);
     position: sticky; top: 0; z-index: 30;
     box-shadow: 0 1px 6px rgba(0,0,0,.15);
@@ -1805,7 +1810,33 @@ __BASE__
      matches the text size (inline svg + vertical-align: baseline) */
   .lamp { height: .72em;  /* cap height: lamp tip = top of G */ width: auto; color: var(--accent);
           vertical-align: baseline; margin-left: .15rem; }
-  #switch { font-size: .8rem; padding: .15rem .5rem; }
+  /* top-left menu: the actions used now and then, so the bar itself
+     holds only what grading needs and fits on one row */
+  .menuwrap { position: relative; }
+  #menubtn { padding: .25rem .45rem; line-height: 1; }
+  #menu {
+    position: absolute; top: calc(100% + .35rem); left: 0; z-index: 40;
+    min-width: 12rem; padding: .3rem 0; background: var(--bg);
+    border: 1px solid var(--border);
+    box-shadow: 0 6px 20px rgba(0,0,0,.25);
+    display: flex; flex-direction: column;
+  }
+  #menu .mi {
+    font: inherit; font-size: .85rem; text-align: left; cursor: pointer;
+    padding: .4rem .9rem; color: var(--fg); background: none;
+    border: none; white-space: nowrap;
+  }
+  #menu .mi:hover, #menu .mi:focus { background: var(--hover-bg);
+                                     outline: none; }
+  #menu .mi:disabled { opacity: .5; cursor: default; }
+  #menu .msep { border: none; border-top: 1px solid var(--border);
+                margin: .3rem 0; }
+  .foldname { font-size: .8rem; color: var(--muted); white-space: nowrap;
+              overflow: hidden; text-overflow: ellipsis; max-width: 12rem; }
+  /* the save indicator lives in a fixed box: ✓ and the busy dots are
+     different shapes, and a box that resized with them moved the page */
+  .hstat { display: inline-flex; align-items: center; gap: .5rem;
+           flex-shrink: 0; }
   .tabs { display: flex; gap: .25rem; }
   .tabs button {
     padding: .3rem .9rem; cursor: pointer; border: none;
@@ -1813,8 +1844,17 @@ __BASE__
   }
   .tabs button:hover { background: var(--hover-bg); }
   .tabs button.active { background: var(--accent); color: var(--bg); }
-  .pwrap { flex: 1; min-width: 120px; max-width: 320px; display: flex;
-           align-items: center; gap: .6rem; }
+  .pwrap { flex: 1 1 220px; min-width: 70px; max-width: 320px;
+           display: flex; align-items: center; gap: .6rem; }
+  .pwrap .pbar { min-width: 24px; }
+  .ptext { flex-shrink: 0; }
+  .tabs, .panelbtns, header h1, #menubtn { flex-shrink: 0; }
+  .panelbtns button { white-space: nowrap; }
+  /* one row at laptop widths: drop the words before anything wraps */
+  @media (max-width: 1180px) { .ptext .plbl { display: none; } }
+  @media (max-width: 1060px) { .panelbtns .lbl { display: none; }
+                               .foldname { max-width: 7rem; } }
+  @media (max-width: 760px) { header { flex-wrap: wrap; } }
   .pbar { flex: 1; height: 8px; background: var(--code-bg); overflow: hidden; }
   .pfill { height: 100%; background: var(--sol-accent); width: 0;
            transition: width .3s; }
@@ -1826,9 +1866,11 @@ __BASE__
     padding: .7rem 1rem; font-size: .85rem; cursor: pointer;
     box-shadow: 0 4px 16px rgba(0,0,0,.3);
   }
-  #savestat { display: inline-flex; align-items: center; min-width: 2rem;
-              justify-content: center; }
-  #savestat .ok { color: var(--sol-accent); font-weight: 700; }
+  #savestat { display: inline-flex; align-items: center;
+              justify-content: center; width: 2rem; height: 1.4rem;
+              line-height: 1; overflow: hidden; flex-shrink: 0; }
+  #savestat .ok { color: var(--sol-accent); font-weight: 700;
+                  font-size: 1rem; line-height: 1; }
   #savestat .dot {
     width: 5px; height: 5px; background: var(--muted); margin: 0 1.5px;
     display: inline-block; animation: pulse 1s infinite ease-in-out;
@@ -2190,11 +2232,40 @@ __BASE__
 </head>
 <body>
 <header>
-  <button class="ghost" id="home" title="Back to the hwGenie home page">
-    ← Home</button>
+  <div class="menuwrap">
+    <button class="ghost" id="menubtn" aria-haspopup="true"
+      aria-expanded="false" title="Menu: home, other assignments, rubric, overview, gradebook, export">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none"
+        stroke="currentColor" stroke-width="1.7" aria-hidden="true"
+        style="vertical-align:-2px"><line x1="2" y1="4" x2="14" y2="4"/>
+        <line x1="2" y1="8" x2="14" y2="8"/><line x1="2" y1="12" x2="14"
+        y2="12"/></svg></button>
+    <div id="menu" role="menu" style="display:none">
+      <button class="mi" id="home" role="menuitem"
+        title="Back to the hwGenie home page">← Home</button>
+      <button class="mi" id="switch" role="menuitem"
+        title="Grade a different assignment">⇄ Switch assignment</button>
+      <hr class="msep" id="msep1">
+      <button class="mi" id="rubricbtn" role="menuitem"
+        title="Edit this assignment's rubric and deadline (labels, points, extra credit)">
+        Rubric</button>
+      <button class="mi" id="overview" role="menuitem"
+        title="How the assignment went: averages per part, distribution, highlights">
+        Overview</button>
+      <button class="mi" id="gradebook" role="menuitem"
+        title="Course gradebook: totals, late work, free lates used">
+        Gradebook</button>
+      <hr class="msep" id="msep2">
+      <button class="mi" id="export" role="menuitem"
+        title="Create the Moodle return files (feedback + zip + CSV)">
+        Export</button>
+      <button class="mi" id="returns" role="menuitem"
+        title="Open this assignment's return files (the Moodle zip and worksheet) in Finder">
+        Return files</button>
+    </div>
+  </div>
   <h1>hwGenie __LAMP__</h1>
-  <button class="ghost" id="switch" title="Grade a different assignment">
-    ⇄ <span id="foldname"></span></button>
+  <span id="foldname" class="foldname"></span>
   <div class="tabs">
     <button id="tab-student" class="active">By Student</button>
     <button id="tab-part">By Part</button>
@@ -2209,7 +2280,7 @@ __BASE__
         stroke="currentColor" stroke-width="1.6" aria-hidden="true"
         style="vertical-align:-2px"><rect x="1.5" y="2" width="13"
         height="12"></rect><line x1="6.2" y1="2" x2="6.2" y2="14"></line>
-      </svg> PDF</button>
+      </svg><span class="lbl"> PDF</span></button>
     <button class="ghost" id="tg-stmt"
       title="Show/hide the problem statement (a)">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none"
@@ -2217,42 +2288,28 @@ __BASE__
         style="vertical-align:-2px"><rect x="2.5" y="1.5" width="11"
         height="13"></rect><line x1="5" y1="5" x2="11" y2="5"></line>
         <line x1="5" y1="8" x2="11" y2="8"></line>
-        <line x1="5" y1="11" x2="9" y2="11"></line></svg> Problem</button>
+        <line x1="5" y1="11" x2="9" y2="11"></line></svg><span class="lbl"> Problem</span></button>
     <button class="ghost" id="tg-main" title="Show/hide the solutions (e)">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none"
         stroke="currentColor" stroke-width="1.6" aria-hidden="true"
         style="vertical-align:-2px"><rect x="1.5" y="2" width="13"
         height="12"></rect><line x1="4.5" y1="6" x2="11.5" y2="6"></line>
-        <line x1="4.5" y1="10" x2="11.5" y2="10"></line></svg>
-      Solutions</button>
+        <line x1="4.5" y1="10" x2="11.5" y2="10"></line></svg><span class="lbl"> Solutions</span></button>
     <button class="ghost" id="tg-list"
       title="Show/hide the student/part list (d)">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none"
         stroke="currentColor" stroke-width="1.6" aria-hidden="true"
         style="vertical-align:-2px"><rect x="1.5" y="2" width="13"
         height="12"></rect><line x1="9.8" y1="2" x2="9.8" y2="14"></line>
-      </svg> List</button>
+      </svg><span class="lbl"> List</span></button>
   </div>
   <span class="sp"></span>
-  <button class="ghost" id="whoami" style="display:none"
-          title="Your name — recorded on the grades you enter (click to change)"></button>
-  <button class="ghost" id="rubricbtn"
-          title="Edit this assignment's rubric and deadline (labels, points, extra credit)">
-    Rubric</button>
-  <button class="ghost" id="overview"
-          title="How the assignment went: averages per part, distribution, highlights">
-    Overview</button>
-  <button class="ghost" id="gradebook"
-          title="Course gradebook: totals, late work, free lates used">
-    Gradebook</button>
-  <button class="ghost" id="export"
-          title="Create the Moodle return files (feedback + zip + CSV)">
-    Export</button>
-  <button class="ghost" id="returns"
-          title="Open this assignment's return files (the Moodle zip and worksheet) in Finder">
-    Return files</button>
-  <span id="saveerr"></span>
-  <span id="savestat" title="Save status"></span>
+  <span class="hstat">
+    <button class="ghost" id="whoami" style="display:none"
+            title="Your name — recorded on the grades you enter (click to change)"></button>
+    <span id="saveerr"></span>
+    <span id="savestat" title="Save status"></span>
+  </span>
 </header>
 <div id="notice" style="display:none"></div>
 <div id="layout">
@@ -2345,7 +2402,8 @@ __FOLDJS__
 function setProgress(g, t) {
   S.progress = [g, t];
   $("#pfill").style.width = t ? (100 * g / t) + "%" : "0";
-  $("#ptext").textContent = `${g} / ${t} parts graded`;
+  $("#ptext").innerHTML = `${g} / ${t}<span class="plbl"> parts graded</span>`;
+  $("#ptext").title = `${g} of ${t} parts graded`;
 }
 
 function gradedCount(u) {
@@ -3755,6 +3813,28 @@ document.addEventListener("keydown", e => {
   }
 });
 
+// ------------------------------------------------------------------ menu --
+function setMenu(open) {
+  $("#menu").style.display = open ? "" : "none";
+  $("#menubtn").setAttribute("aria-expanded", open ? "true" : "false");
+}
+$("#menubtn").addEventListener("click", ev => {
+  ev.stopPropagation();
+  setMenu($("#menu").style.display === "none");
+});
+document.addEventListener("click", ev => {
+  if (!ev.target.closest(".menuwrap")) setMenu(false);
+});
+document.addEventListener("keydown", ev => {
+  if (ev.key === "Escape" && $("#menu").style.display !== "none") {
+    setMenu(false);
+    $("#menubtn").focus();
+  }
+});
+// every item closes the menu after doing its thing
+document.querySelectorAll("#menu .mi").forEach(b =>
+  b.addEventListener("click", () => setMenu(false)));
+
 $("#switch").addEventListener("click", async () => {
   await settleSaves();
   if (saveState() !== "clean") { updateSaveStat(); return; }
@@ -3843,6 +3923,9 @@ $("#returns").addEventListener("click", openReturns);
     $("#gradebook").style.display = "none";
     $("#overview").style.display = "none";
     $("#home").style.display = "none";
+    $("#msep1").style.display = "none";
+    $("#msep2").style.display = "none";
+    $("#menubtn").title = "Menu: switch assignment";
     updateWhoami();
     promptName(false);
   }
