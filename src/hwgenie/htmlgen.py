@@ -159,6 +159,9 @@ class HtmlConverter:
         self.extensions = list(extensions)
         self._ext_macros, self._ext_envs = handler_tables(self.extensions)
         self.used_extensions: List[str] = []
+        # The folder of the document being built (set by build_html), for
+        # an extension that reads files kept beside it.
+        self.source_dir = None
         # Give each code listing a Copy button (pages built by render_page,
         # which carries the button's script and style).
         self.copy_code = copy_code
@@ -291,6 +294,7 @@ class HtmlConverter:
         sub = HtmlConverter(s, self.include_solutions, self.section,
                             extensions=self.extensions)
         sub.used_extensions = self.used_extensions
+        sub.source_dir = self.source_dir
         sub.labels = self.labels
         sub.label_anchors = self.label_anchors
         nodes = texscan.parse_nodes(texscan.mask_verbatim(s))
@@ -401,6 +405,12 @@ class HtmlConverter:
         """Up to `count` argument groups of the macro at nodes[i], and the
         index of the node after them."""
         return self._macro_args(nodes, i, count)
+
+    def starred_macro_args(self, nodes, i: int, count: int
+                           ) -> Tuple[bool, List, int]:
+        """macro_args for a macro with a starred form: whether the star
+        was there, the argument groups, and the index of the next node."""
+        return self._starred_macro_args(nodes, i, count)
 
     def _extension(self, hit, *args):
         """Run an extension's handler; NotImplemented when it declines."""

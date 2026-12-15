@@ -268,6 +268,7 @@ def build_html(
         variant_text, include_solutions=include_solutions,
         section=section, extra_preamble=extra_preamble,
         tikz_svgs=tikz_svgs, copy_code=True, extensions=exts)
+    conv.source_dir = source_dir
     body = conv.convert()
     result.warnings.extend(sorted(set(conv.warnings)))
     head_extra, body_end = rext.assets(exts, conv.used_extensions)

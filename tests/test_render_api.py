@@ -157,3 +157,75 @@ def test_renderer_does_not_load_the_course_application():
                          text=True, check=True,
                          cwd=Path(__file__).resolve().parents[1])
     assert out.stdout.strip() == ""
+
+
+# ------------------------------------------------- the interactive extension
+
+INTERACTIVE = (
+    "\\begin{interactive}{slide}\n"
+    "\\begin{figure}[H]\n"
+    "\\caption{Here \\iwhen*{left}{$a$ first}\\iwhen{right}{$b$ second}.}\n"
+    "\\end{figure}\n"
+    "\\end{interactive}\n")
+
+
+def _interactive_conv(tmp_path, body=INTERACTIVE, script="fig.state('right'); // </b>"):
+    (tmp_path / "course.yml").write_text("course: X\n", encoding="utf-8")
+    src = tmp_path / "source" / "lessons"
+    src.mkdir(parents=True)
+    if script is not None:
+        (tmp_path / "interactives").mkdir()
+        (tmp_path / "interactives" / "slide.js").write_text(script, encoding="utf-8")
+    conv = HtmlConverter("\\begin{document}\n" + body + "\\end{document}",
+                         extensions=rext.resolve(["interactive"]))
+    conv.source_dir = src
+    return conv, conv.convert()
+
+
+def test_interactive_wraps_the_figure_with_its_script(tmp_path):
+    conv, html = _interactive_conv(tmp_path)
+    assert ('<div class="hw-interactive" data-hw-needs="hwInteractive" '
+            'data-interactive="slide">') in html
+    assert '<figure class="fig"' in html
+    # The script is found at the course root and cannot close its element.
+    assert "fig.state('right'); // <\\/b></script>" in html
+    assert '<span class="hw-when" data-when="left">$a$ first</span>' in html
+    assert '<span class="hw-when" data-when="right" hidden>$b$ second</span>' in html
+    assert conv.used_extensions == ["interactive"] and not conv.warnings
+
+
+def test_interactive_without_its_script_stays_static(tmp_path):
+    conv, html = _interactive_conv(tmp_path, script=None)
+    assert "hw-interactive" not in html and '<figure class="fig"' in html
+    assert any("no interactives/slide.js" in w for w in conv.warnings)
+
+
+# -------------------------------------------------- the checkpoint extension
+
+CHECKPOINT = (
+    "\\begin{checkpoint}\n"
+    "Is $[0,1]$ open?\n"
+    "\\begin{choices}\n"
+    "\\choice Yes, \\textbf{always}.\n"
+    "\\correct No.\n"
+    "\\end{choices}\n"
+    "\\begin{explanation}\nBalls around $0$.\n\\end{explanation}\n"
+    "\\end{checkpoint}\n")
+
+
+def test_checkpoint_question_choices_and_explanation():
+    conv, html = convert(CHECKPOINT, rext.resolve(["checkpoint"]))
+    assert '<div class="thmblock hw-check" data-hw-needs="hwCheck">' in html
+    assert "<p>Is $[0,1]$ open?</p>" in html
+    assert html.count('type="radio"') == 2 and html.count("data-right") == 1
+    wrong, right = html.index("Yes, <strong>always</strong>."), html.index("No.")
+    assert wrong < html.index("data-right") < right
+    assert '<span class="hw-choice-text">No.</span>' in html
+    assert html.index("hw-check-explain") < html.index("Balls around")
+    assert conv.used_extensions == ["checkpoint"] and not conv.warnings
+
+
+def test_checkpoint_warns_without_one_right_answer():
+    conv, _ = convert(CHECKPOINT.replace("\\correct", "\\choice"),
+                      rext.resolve(["checkpoint"]))
+    assert any("exactly one choice" in w for w in conv.warnings)

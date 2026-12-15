@@ -21,8 +21,11 @@ A course turns extensions on in course.yml:
 
     extensions: reveal, mypackage.widgets
 
-Each entry is a registered name, or a module to import that defines
-``extension`` (one Extension) or ``extensions`` (several).  A caller of
+Each entry is a registered name, one of hwgenie's own extensions
+(``interactive``: figures the reader can drag, see interactive.py;
+``checkpoint``: questions the reader answers, see checkpoint.py), or a
+module to import that defines ``extension`` (one Extension) or
+``extensions`` (several).  A caller of
 build_html can also pass Extension objects directly.
 
 Handlers
@@ -38,6 +41,9 @@ Handlers take precedence over the converter's own handling of the same
 name, and run in both of its passes; ``conv.collecting`` is true in the
 first, which only gathers \\label targets.  ``conv.raw(node)`` is a node's
 source text, for an element whose content is not LaTeX.
+``conv.starred_macro_args(nodes, i, count)`` is macro_args for a macro
+with a starred form: (starred, groups, next index).  ``conv.source_dir``
+is the folder of the document being built, or None.
 """
 
 from __future__ import annotations
@@ -65,6 +71,11 @@ class Extension:
 
 
 _REGISTRY: Dict[str, Extension] = {}
+
+# Extensions that come with hwgenie, by the module that defines each.
+# Imported only when a course asks for one.
+BUILTIN = {"interactive": "hwgenie.interactive",
+           "checkpoint": "hwgenie.checkpoint"}
 
 
 def register(ext: Extension) -> Extension:
@@ -104,7 +115,7 @@ def resolve(items: Iterable[Union[str, Extension]]) -> List[Extension]:
         elif item in _REGISTRY:
             found = [_REGISTRY[item]]
         else:
-            found = _from_module(item)
+            found = _from_module(BUILTIN.get(item, item))
         for ext in found:
             if all(ext.name != e.name for e in out):
                 out.append(ext)
