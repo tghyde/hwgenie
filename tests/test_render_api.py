@@ -216,13 +216,33 @@ CHECKPOINT = (
 def test_checkpoint_question_choices_and_explanation():
     conv, html = convert(CHECKPOINT, rext.resolve(["checkpoint"]))
     assert '<div class="thmblock hw-check" data-hw-needs="hwCheck">' in html
+    assert '<p class="thm-head">Gut Check</p>' in html
     assert "<p>Is $[0,1]$ open?</p>" in html
-    assert html.count('type="radio"') == 2 and html.count("data-right") == 1
-    wrong, right = html.index("Yes, <strong>always</strong>."), html.index("No.")
-    assert wrong < html.index("data-right") < right
-    assert '<span class="hw-choice-text">No.</span>' in html
+    assert html.count('class="hw-choice"') == 2 and html.count("data-right") == 1
+    assert ('<span class="hw-choice-letter">(a)</span>'
+            '<span class="hw-choice-text">Yes, <strong>always</strong>.</span>') in html
+    assert ('data-right><span class="hw-choice-letter">(b)</span>'
+            '<span class="hw-choice-text">No.</span>') in html
     assert html.index("hw-check-explain") < html.index("Balls around")
     assert conv.used_extensions == ["checkpoint"] and not conv.warnings
+
+
+def test_checkpoint_yes_no_questions():
+    conv, html = convert(
+        "\\begin{checkpoint}\n"
+        "\\yesno{yes}{Is $a$ open?}\n"
+        "\\yesno{no}{Is $b$ open?}\n"
+        "\\begin{explanation}\nWhy.\n\\end{explanation}\n"
+        "\\end{checkpoint}\n", rext.resolve(["checkpoint"]))
+    assert html.count('class="hw-q hw-q-yesno"') == 2
+    assert "hw-choice-letter" not in html
+    first, second = html.split('class="hw-q hw-q-yesno"')[1:]
+    assert "Is $a$ open?" in first and "Is $b$ open?" in second
+    yes = 'data-right><span class="hw-choice-text">Yes</span>'
+    no = 'data-right><span class="hw-choice-text">No</span>'
+    assert yes in first and no not in first
+    assert no in second and yes not in second
+    assert html.count("hw-check-submit") == 1 and not conv.warnings
 
 
 def test_checkpoint_warns_without_one_right_answer():
