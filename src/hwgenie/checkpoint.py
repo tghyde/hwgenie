@@ -155,7 +155,7 @@ CSS = """<style>
 .hw-q { margin: .7rem 0 .8rem; }
 .hw-choice {
   font: inherit; color: inherit; text-align: left; cursor: pointer;
-  padding: .45rem .8rem; border: 1px solid var(--border); border-radius: 6px;
+  padding: .45rem .8rem; border: 1px solid var(--border); border-radius: 0;
   background: var(--bg);
 }
 .hw-choice:hover { border-color: var(--accent); }
@@ -186,7 +186,7 @@ CSS = """<style>
 .hw-check-actions { display: flex; align-items: center; gap: .9rem; margin: 0 0 .2rem; }
 .hw-check-submit {
   font: 600 .9rem system-ui, -apple-system, "Segoe UI", sans-serif;
-  padding: .4rem 1.1rem; border-radius: 6px; cursor: pointer;
+  padding: .4rem 1.1rem; border-radius: 0; cursor: pointer;
   border: 1px solid var(--accent); background: var(--accent); color: var(--bg);
 }
 .hw-check-submit:disabled { opacity: .45; cursor: default; }
